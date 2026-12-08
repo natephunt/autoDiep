@@ -84,7 +84,38 @@ ZONE_SHRINK_END = 120.0        # zone reaches its final radius here
 ZONE_FINAL_RADIUS = 150.0
 ZONE_DPS = 15.0                # damage per second outside the zone
 
+# Battle royale rule versions (AUTODIEP_BR_RULES, read at import):
+#   v1  zone does a flat ZONE_DPS; at the time cap every survivor is 1st.
+#   v2  zone does max(ZONE_DPS, ZONE_DPS_FRAC x max hp) per second, so
+#       sitting outside it kills any tank in ~17 s whatever its level; at the
+#       time cap survivors are ranked by health (no shared win for hiding).
+import os as _os
+BR_RULES = _os.environ.get("AUTODIEP_BR_RULES", "v1")
+assert BR_RULES in ("v1", "v2"), BR_RULES
+ZONE_DPS_FRAC = 0.06
+
+# --- Free-for-all (AUTODIEP_MODE=ffa, or main.py --ffa) ---
+# Like diep's FFA: no zone, a bigger map, dead tanks respawn at level 1 as
+# Basic. Training worlds reset every FFA_MATCH_TIME seconds; the playable
+# game runs without a limit. Read at import, so child processes inherit it.
+import os as _os
+GAME_MODE = _os.environ.get("AUTODIEP_MODE", "br")
+assert GAME_MODE in ("br", "ffa"), GAME_MODE
+FFA = GAME_MODE == "ffa"
+FFA_WORLD_SIZE = 3400          # ~2x the battle royale map's area
+FFA_SHAPE_COUNT = {"square": 80, "triangle": 40, "pentagon": 16}   # 2x, same density
+FFA_RESPAWN_DELAY = 2.0
+FFA_MATCH_TIME = 300.0
+FFA_SPAWN_CLEARANCE = 700.0    # respawn at least this far from living tanks when possible
+
 # --- Leveling ---
+# AUTODIEP_NO_CLASSES=1: every tank stays Basic, and the RL observation
+# uses the pre-classes layout (for checkpoints trained before classes,
+# e.g. run br_2026-11-23_11-31-05). Read at import, so child processes
+# inherit it.
+import os as _os
+CLASSES_ENABLED = _os.environ.get("AUTODIEP_NO_CLASSES") != "1"
+
 MAX_LEVEL = 20                 # diep's 45 compressed; one stat point per level after 1 -> 19 points
 STAT_MAX = 7                   # 8 stats x 7 = 56, so you can't max everything
 STAT_NAMES = [

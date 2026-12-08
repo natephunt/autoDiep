@@ -190,6 +190,8 @@ class Tank(Entity):
 
     def class_options(self):
         """Classes this tank can evolve into right now."""
+        if not s.CLASSES_ENABLED:
+            return []
         return [n for n in self.cls.upgrades if self.level >= TIER_LEVELS[TANKS[n].tier]]
 
     def evolve(self, name):

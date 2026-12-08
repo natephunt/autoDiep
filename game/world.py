@@ -85,9 +85,15 @@ def visible(viewer, thing):
 
 
 class World:
-    def __init__(self, n_tanks=s.BR_TANK_COUNT, size=s.BR_WORLD_SIZE, seed=None):
+    """Battle royale by default; free-for-all when settings.FFA (no zone,
+    respawns, bigger map). time_limit: FFA match length in seconds (None =
+    endless, for the playable game)."""
+
+    def __init__(self, n_tanks=s.BR_TANK_COUNT, size=None, seed=None, time_limit=s.FFA_MATCH_TIME):
         self.n_tanks = n_tanks
-        self.size = size
+        self.ffa = s.FFA
+        self.size = size or (s.FFA_WORLD_SIZE if self.ffa else s.BR_WORLD_SIZE)
+        self.time_limit = time_limit
         self.rng = random.Random(seed)
         self.reset()
 
@@ -108,7 +114,7 @@ class World:
             t.rng = random.Random(self.rng.random())
             self.tanks.append(t)
         self.shapes = []
-        for kind, count in s.BR_SHAPE_COUNT.items():
+        for kind, count in (s.FFA_SHAPE_COUNT if self.ffa else s.BR_SHAPE_COUNT).items():
             for _ in range(count):
                 self._spawn_shape(kind)
         self.shape_respawns = []  # [seconds_left, kind]
@@ -117,7 +123,9 @@ class World:
                                           size / 2 + self.rng.uniform(-off, off))
         corners = [pygame.Vector2(x, y) for x in (0, size) for y in (0, size)]
         self.zone_start_radius = max(self.zone_center.distance_to(c) for c in corners)
-        self.placement = [None] * self.n_tanks  # 1 = winner
+        self.placement = [None] * self.n_tanks  # 1 = winner (battle royale only)
+        self.respawn_at = [None] * self.n_tanks  # FFA: time a dead tank comes back
+        self.deaths = [0] * self.n_tanks         # FFA: per slot, this match
         self._clear_frame_stats()
 
     def _spawn_points(self):
@@ -141,14 +149,18 @@ class World:
         n = self.n_tanks
         self.dealt = [0.0] * n   # damage dealt to other tanks this frame
         self.taken = [0.0] * n   # damage taken from any source this frame
+        self.dealt_frac = [0.0] * n  # damage dealt, in victims' health bars
         self.xp_gained = [0.0] * n
         self.kills = [0] * n
+        self.kill_levels = [0] * n   # sum of the levels of the tanks killed this frame
         self.died = [False] * n
 
     # ---------- queries ----------
 
     @property
     def zone_radius(self):
+        if self.ffa:
+            return 1e9      # no zone
         t = (self.time - s.ZONE_SHRINK_START) / (s.ZONE_SHRINK_END - s.ZONE_SHRINK_START)
         t = min(1.0, max(0.0, t))
         return self.zone_start_radius + (s.ZONE_FINAL_RADIUS - self.zone_start_radius) * t
@@ -196,10 +208,21 @@ class World:
         self._respawn_shapes(dt)
         self.time += dt
 
+        if self.ffa:
+            self._respawn_tanks()
+            if self.time_limit is not None and self.time >= self.time_limit:
+                self.done = True
+            return
         alive = sum(t.alive for t in self.tanks)
         if alive <= 1 or self.time >= s.BR_MATCH_TIME:
-            for t in self.tanks:
-                if t.alive:
+            survivors = [t for t in self.tanks if t.alive]
+            if s.BR_RULES == "v2":
+                # Time cap: rank survivors by health instead of a shared win.
+                survivors.sort(key=lambda t: -t.hp / t.max_hp)
+                for k, t in enumerate(survivors):
+                    self.placement[t.idx] = k + 1
+            else:
+                for t in survivors:
                     self.placement[t.idx] = 1
             self.done = True
 
@@ -212,6 +235,7 @@ class World:
         if attacker is not None and attacker is not victim:
             victim.last_attacker = attacker
             self.dealt[attacker.idx] += actual
+            self.dealt_frac[attacker.idx] += actual / victim.max_hp
 
     def _hurt_shape(self, shape, amount, attacker):
         if not shape.alive:
@@ -223,11 +247,49 @@ class World:
             attacker.add_xp(xp)
             self.xp_gained[attacker.idx] += xp
 
+    def _respawn_tanks(self):
+        """FFA: bring dead tanks back as fresh level-1 Basics. The Tank object
+        is re-initialised in place, so the game's player / bot references
+        stay valid."""
+        for t in self.tanks:
+            if t.alive:
+                continue
+            if self.respawn_at[t.idx] is None:
+                self.respawn_at[t.idx] = self.time + s.FFA_RESPAWN_DELAY
+            elif self.time >= self.respawn_at[t.idx]:
+                self.respawn_at[t.idx] = None
+                colors = (t.color, t.barrel_color, t.bullet_color)
+                idx, rng = t.idx, t.rng
+                Tank.__init__(t, self._respawn_point(), *colors, arena_size=(self.size, self.size))
+                t.idx, t.rng = idx, rng
+                self.placement[idx] = None   # (deaths are detected via placement)
+                t.angle = self.rng.uniform(-math.pi, math.pi)
+                t.last_attacker = None
+
+    def _respawn_point(self):
+        """Of 40 random spots, the one farthest from any living tank."""
+        live = [t.pos for t in self.tanks if t.alive]
+        best, best_d = None, -1.0
+        for _ in range(40):
+            p = pygame.Vector2(self.rng.uniform(150, self.size - 150),
+                               self.rng.uniform(150, self.size - 150))
+            d = min((p.distance_to(q) for q in live), default=1e9)
+            if d > best_d:
+                best, best_d = p, d
+            if d >= s.FFA_SPAWN_CLEARANCE and self.rng.random() < 0.5:
+                break
+        return best
+
     def _zone_damage(self, dt):
+        if self.ffa:
+            return
         r2 = self.zone_radius ** 2
         for t in self.tanks:
             if t.alive and t.pos.distance_squared_to(self.zone_center) > r2:
-                self._hurt_tank(t, s.ZONE_DPS * dt, None)
+                dps = s.ZONE_DPS
+                if s.BR_RULES == "v2":
+                    dps = max(dps, s.ZONE_DPS_FRAC * t.max_hp)
+                self._hurt_tank(t, dps * dt, None)
 
     def _collisions(self, dt):
         """diep collisions: every overlapping pair trades damage and pushes
@@ -351,8 +413,10 @@ class World:
         for t in newly_dead:
             self.placement[t.idx] = place
             self.died[t.idx] = True
+            self.deaths[t.idx] += 1
             killer = t.last_attacker
             if killer is not None and killer.alive:
+                self.kill_levels[killer.idx] += t.level
                 xp = t.xp * s.KILL_XP_SHARE + s.KILL_XP_BASE
                 killer.add_xp(xp)
                 killer.kills += 1

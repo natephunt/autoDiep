@@ -50,11 +50,12 @@ def main():
     if len(sys.argv) > 1:
         run = sys.argv[1]
     else:
-        runs = sorted(d for d in os.listdir(root) if d.startswith("br_")
-                      and os.path.isfile(os.path.join(root, d, "metrics.csv")))
+        # The run trained most recently (several experiments share checkpoints/).
+        runs = [os.path.join(root, d) for d in os.listdir(root) if d.startswith("br_")
+                and os.path.isfile(os.path.join(root, d, "metrics.csv"))]
         if not runs:
             raise SystemExit("No checkpoints/br_* run with a metrics.csv yet.")
-        run = os.path.join(root, runs[-1])
+        run = max(runs, key=lambda r: os.path.getmtime(os.path.join(r, "metrics.csv")))
     path = os.path.join(run, "metrics.csv")
     with open(path, newline="") as f:
         rows = [{k: num(v) for k, v in r.items()} for r in csv.DictReader(f)]
@@ -122,6 +123,11 @@ def main():
         notes.append(f"large policy updates (kl {last['kl']:.3f}) - may be unstable")
     if notes:
         print("\n  notes: " + "\n         ".join(notes))
+    if os.path.isfile(os.path.join(run, "pipeline.json")):
+        with open(os.path.join(run, "pipeline.json")) as f:
+            from .br_pipeline import table
+            print("\n  plan chunks (200 matches vs bots each; rl.br_pipeline):")
+            print(table(json.load(f)))
     print()
 
 

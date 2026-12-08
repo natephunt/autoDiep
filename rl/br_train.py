@@ -12,6 +12,7 @@ import argparse
 import csv
 import json
 import os
+import random
 import threading
 import time
 from collections import deque
@@ -21,8 +22,10 @@ import torch
 import torch.nn as nn
 
 from .br_env import VecBR
-from .br_policy import ACTION_KEYS, BRPolicy, actions_to_array
+from .br_policy import ACTION_KEYS, BRPolicy, BRPolicyPerClass, actions_to_array, policy_from_state_dict
+from .br_warmstart import load_or_widen
 from .checkpoint_utils import new_run_name
+from game.settings import FFA
 from game.tanks import CLASS_NAMES
 
 
@@ -38,6 +41,9 @@ def parse_args():
     p.add_argument("--gamma", type=float, default=0.995)
     p.add_argument("--gae-lambda", type=float, default=0.95)
     p.add_argument("--clip", type=float, default=0.2)
+    p.add_argument("--target-kl", type=float, default=None,
+                   help="stop a rollout's update passes early once the policy has moved this "
+                        "far (mean KL vs the pre-update policy) - keeps updates from overshooting")
     p.add_argument("--entropy-coef", type=float, default=0.01)
     p.add_argument("--entropy-coef-final", type=float, default=0.001)
     p.add_argument("--evolve-eps", type=float, default=1.0,
@@ -51,11 +57,36 @@ def parse_args():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--sync", action="store_true",
                    help="collect and update in turn instead of overlapping them")
+    p.add_argument("--arch", choices=["dense", "per-class"], default=None,
+                   help="new run only: per-class = shared first layer, then a separate "
+                        "hidden layer + outputs per class. Default: same as --init-from's "
+                        "checkpoint, else dense. Resumes keep the saved arch")
+    p.add_argument("--run-name", type=str, default=None,
+                   help="new run only: folder name under checkpoints/ (default br_<date>)")
+    p.add_argument("--init-from", type=str, default=None,
+                   help="new run only: start from this checkpoint's weights (pre-classes "
+                        "checkpoints are widened, see rl/br_warmstart.py)")
+    # Opponent mix. In each non-self-play match the last --scripted-slots
+    # tanks are ScriptedBots and the --old-slots before them are an older
+    # snapshot of this run; only the remaining tanks are trained.
+    p.add_argument("--scripted-slots", type=int, default=0)
+    p.add_argument("--old-slots", type=int, default=0)
+    p.add_argument("--herders", type=int, default=0,
+                   help="of each mixed match's scripted bots, this many try to push their "
+                        "target out of the zone (training only; evaluation bots never herd)")
+    p.add_argument("--selfplay-share", type=float, default=0.0,
+                   help="fraction of matches with no scripted / old opponents")
+    p.add_argument("--old-min-age", type=int, default=2_000_000,
+                   help="old opponents are snapshots at least this many steps old")
     return p.parse_args()
 
 
+PLAY_EVOLVE_EPS = 1.0   # set in main(): how this run's checkpoints pick classes when played
+
+
 def save(net, opt, timesteps, run_dir):
-    payload = {"model": net.state_dict(), "optimizer": opt.state_dict(), "timesteps": timesteps}
+    payload = {"model": net.state_dict(), "optimizer": opt.state_dict(), "timesteps": timesteps,
+               "play_evolve_eps": PLAY_EVOLVE_EPS}
     torch.save(payload, os.path.join(run_dir, "latest.pt"))
     torch.save(payload, os.path.join(run_dir, f"step_{timesteps}.pt"))
 
@@ -87,18 +118,26 @@ def _evaluate(net, env, matches, deterministic):
             float(np.mean([e["level"] for e in results])))
 
 
-def collect(actor, env, state, T):
-    """Play T steps of every match with `actor`. state["obs"] carries the
-    latest observation between rollouts."""
+def collect(actor, env, state, T, old=None, old_rows=None, is_trained=None):
+    """Play T steps of every match with `actor` (rows in old_rows with the
+    `old` snapshot instead; those aren't training samples). state["obs"]
+    carries the latest observation between rollouts."""
+    use_old = old is not None and old_rows is not None and len(old_rows) > 0
     obs, tm, um, sm, valid = state["obs"]
+    if use_old:
+        valid = valid.copy(); valid[old_rows.numpy()] = 0
     buf = {k: [] for k in ("obs", "tm", "um", "sm", "valid", "logp", "value", "rew", "done")}
     acts = {k: [] for k in ACTION_KEYS}
     eps_out = []
     for _ in range(T):
         tens = [torch.as_tensor(x) for x in (obs, tm, um, sm)]
         a, logp, value = actor.act(*tens)
+        if use_old:
+            ao, _, _ = old.act(*(x[old_rows] for x in tens))
+            for k in a:
+                a[k][old_rows] = ao[k]
         rew, done, eps = env.step(actions_to_array(a))
-        eps_out += [e for e in eps if not e["scripted"]]
+        eps_out += [e for e in eps if (is_trained(e) if is_trained else not e["scripted"])]
         for k, v in zip(("obs", "tm", "um", "sm", "valid", "logp", "value", "rew", "done"),
                         (*tens, torch.as_tensor(valid), logp, value,
                          torch.as_tensor(rew), torch.as_tensor(done))):
@@ -106,6 +145,8 @@ def collect(actor, env, state, T):
         for k in ACTION_KEYS:
             acts[k].append(a[k])
         obs, tm, um, sm, valid = env.observe()
+        if use_old:
+            valid[old_rows.numpy()] = 0
     _, _, last_value = actor.act(*(torch.as_tensor(x) for x in (obs, tm, um, sm)))
     state["obs"] = (obs, tm, um, sm, valid)
     return {"B": {k: torch.stack(v) for k, v in buf.items()},
@@ -115,28 +156,84 @@ def collect(actor, env, state, T):
 
 
 def main():
+    global PLAY_EVOLVE_EPS
     args = parse_args()
+    # Runs that train the class choice (--evolve-eps-final < 1) are played
+    # with the policy's own pick; the rest pick classes at random.
+    PLAY_EVOLVE_EPS = 1.0 if args.evolve_eps_final >= 1.0 else 0.0
     torch.manual_seed(args.seed)
     torch.set_num_threads(2)
-    net = BRPolicy()
-    opt = torch.optim.Adam(net.parameters(), lr=args.lr, eps=1e-5)
     timesteps = 0
     if args.resume:
         path = args.resume if args.resume.endswith(".pt") else os.path.join(args.resume, "latest.pt")
         ckpt = torch.load(path)
-        net.load_state_dict(ckpt["model"])
+        net = policy_from_state_dict(ckpt["model"])
+        opt = torch.optim.Adam(net.parameters(), lr=args.lr, eps=1e-5)
         opt.load_state_dict(ckpt["optimizer"])
         timesteps = ckpt["timesteps"]
         run_dir = os.path.dirname(path)
         print(f"Resuming {run_dir} at {timesteps}")
     else:
-        run_dir = os.path.join("checkpoints", "br_" + new_run_name())
+        run_dir = os.path.join("checkpoints", args.run_name or "br_" + new_run_name())
+        sd = load_or_widen(args.init_from) if args.init_from else None
+        arch = args.arch or ("per-class" if sd is not None and "x_w2" in sd else "dense")
+        net = BRPolicyPerClass() if arch == "per-class" else BRPolicy()
+        if sd is not None:
+            if isinstance(net, BRPolicyPerClass) and "x_w2" not in sd:
+                net.load_state_dict(sd, strict=False)   # dense -> every class expert
+                net.copy_dense_into_experts()
+            else:
+                net.load_state_dict(sd)
+            print(f"New run {run_dir} ({type(net).__name__}), weights from {args.init_from}")
+        opt = torch.optim.Adam(net.parameters(), lr=args.lr, eps=1e-5)
     os.makedirs(run_dir, exist_ok=True)
+    if not args.resume:
+        save(net, opt, 0, run_dir)   # step_0 also seeds the old-opponent pool
     with open(os.path.join(run_dir, "run.json"), "w") as f:
         json.dump(vars(args), f, indent=2)  # read by rl/br_status.py
     start = timesteps
 
-    env = VecBR(args.workers, args.matches_per_worker, seed=args.seed)
+    n_matches = args.workers * args.matches_per_worker
+    n_self = round(args.selfplay_share * n_matches) if (args.scripted_slots or args.old_slots) else n_matches
+    mixed = [m >= n_self for m in range(n_matches)]
+    S, O = args.scripted_slots, args.old_slots
+    scripted_slots = tuple(range(10 - S, 10))
+    old_slots = tuple(range(10 - S - O, 10 - S))
+    env = VecBR(args.workers, args.matches_per_worker, seed=args.seed,
+                scripted=[scripted_slots if mx else () for mx in mixed], herders=args.herders)
+    old_rows = torch.as_tensor([m * 10 + sl for m in range(n_matches) if mixed[m] for sl in old_slots],
+                               dtype=torch.long)
+    print(f"{n_matches} matches: {n_self} self-play, {n_matches - n_self} with "
+          f"{10 - S - O} policy / {O} old / {S} scripted tanks")
+
+    def is_trained(e):
+        """Episode of a tank the current policy drove."""
+        if e["scripted"]:
+            return False
+        return not (mixed[e["seed"] - args.seed] and e["slot"] in old_slots)
+
+    def same_arch():
+        return type(net)(obs_dim=net.trunk[0].in_features, hidden=net.trunk[0].out_features)
+
+    old_net = same_arch() if O else None
+
+    def refresh_old():
+        """Load a random snapshot of this run at least --old-min-age old."""
+        pool = []
+        for fn in os.listdir(run_dir):
+            if fn.startswith("step_") and fn.endswith(".pt"):
+                ts = int(fn[5:-3])
+                if ts <= timesteps - args.old_min_age or ts == 0:
+                    pool.append(fn)
+        fn = random.choice(pool) if pool else None
+        if fn:
+            old_net.load_state_dict(torch.load(os.path.join(run_dir, fn))["model"])
+        else:
+            old_net.load_state_dict(net.state_dict())
+        old_net.evolve_eps = 1.0
+        return fn or "current weights"
+    if old_net is not None:
+        print(f"old opponents: {refresh_old()}")
     eval_env = VecBR(args.workers, 1, seed=1_000_000, scripted=range(1, 10))
     N, T = env.n, args.n_steps
 
@@ -179,19 +276,22 @@ def main():
     # cost is that each rollout comes from the weights one update old, which
     # PPO's stored log-probs and clipping already account for. --sync plays
     # and updates in turn, as before.
-    actor = BRPolicy()
+    actor = same_arch()
     state = {"obs": env.observe()}
 
     def start_collect():
+        # New old-opponent snapshot every save (never while a rollout runs).
+        if old_net is not None and rollout > 0 and rollout % args.save_every == 0:
+            refresh_old()
         actor.load_state_dict(net.state_dict())
         actor.evolve_eps = evolve_eps_at(timesteps)
         if args.sync:
-            return collect(actor, env, state, T)
+            return collect(actor, env, state, T, old_net, old_rows, is_trained)
         box = {}
 
         def run():
             try:
-                box["data"] = collect(actor, env, state, T)
+                box["data"] = collect(actor, env, state, T, old_net, old_rows, is_trained)
             except BaseException as e:  # re-raised on the main thread
                 box["error"] = e
         th = threading.Thread(target=run, daemon=True)
@@ -258,7 +358,10 @@ def main():
         with torch.no_grad():
             lr_b = F["logp"] - prox
             stats["lag_kl"] = ((lr_b.exp() - 1) - lr_b).mean().item()
-        for _ in range(args.epochs):
+        for epoch in range(args.epochs):
+            if args.target_kl and epoch > 0 and epoch_kl > args.target_kl:
+                break
+            epoch_kl, epoch_n = 0.0, 0
             perm = torch.randperm(n_valid)
             for s0 in range(0, n_valid, args.minibatch_size):
                 mb = perm[s0:s0 + args.minibatch_size]
@@ -276,7 +379,10 @@ def main():
                 nn.utils.clip_grad_norm_(net.parameters(), 0.5)
                 opt.step()
                 with torch.no_grad():
-                    stats["kl"] += ((ratio - 1) - log_ratio).mean().item()
+                    kl_mb = ((ratio - 1) - log_ratio).mean().item()
+                    stats["kl"] += kl_mb
+                    epoch_kl = (epoch_kl * epoch_n + kl_mb) / (epoch_n + 1)
+                    epoch_n += 1
                     stats["clip_frac"] += ((ratio - 1).abs() > args.clip).float().mean().item()
                     stats["entropy"] += ent.mean().item()
                     stats["n"] += 1
@@ -299,13 +405,13 @@ def main():
             for c in CLASS_NAMES:
                 eps_c = [e for e in recent if e["cls"] == c]
                 row[f"cls_{c}"] = len(eps_c) / len(recent)
-                if eps_c:
+                if eps_c and eps_c[0]["placement"] is not None:      # (no placement in FFA)
                     row[f"place_{c}"] = np.mean([e["placement"] for e in eps_c])
         line = (f"t={timesteps:>10d} fps={fps:>6d} ent={stats['entropy']:.2f} kl={stats['kl']:.4f} "
                 f"ev={ev.item():+.2f} aim_std={row['aim_std']:.3f} "
                 f"len={row.get('match_len', 0):5.1f}s lvl={row.get('avg_level', 0):4.1f} "
                 f"kills={row.get('avg_kills', 0):.2f}")
-        if rollout % args.eval_every == 0:
+        if rollout % args.eval_every == 0 and not FFA:   # FFA: see rl/br_eval.py ffa
             row["eval_place_sto"], row["eval_win_sto"], row["eval_level_sto"] = evaluate(
                 net, eval_env, args.eval_matches, deterministic=False)
             row["eval_place_det"], row["eval_win_det"], _ = evaluate(

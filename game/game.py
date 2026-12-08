@@ -1,4 +1,6 @@
 """Playable battle royale: you (blue) vs 9 bots, no respawns, shrinking zone.
+With settings.FFA (main.py --ffa): free-for-all, no zone, everyone respawns
+at level 1, endless.
 
 Controls:
   WASD / arrows   move          mouse        aim
@@ -42,7 +44,7 @@ class ScriptedBots:
 class Game:
     def __init__(self, bots=None, spectate=False):
         pygame.init()
-        pygame.display.set_caption("autoDiep - battle royale")
+        pygame.display.set_caption("autoDiep - " + ("free-for-all" if s.FFA else "battle royale"))
         self.screen = pygame.display.set_mode((s.SCREEN_WIDTH, s.SCREEN_HEIGHT))
         self.clock = pygame.time.Clock()
         self.font = pygame.font.SysFont("arial", 18)
@@ -56,7 +58,8 @@ class Game:
     # ---------- setup ----------
 
     def new_match(self):
-        self.world = World()
+        self.world = World(time_limit=None)      # FFA: endless (ignored in battle royale)
+        self.total_kills = [0] * self.world.n_tanks
         self.size = self.world.size
         self.player = None if self.spectate else self.world.tanks[0]
         for t in self.world.tanks:
@@ -112,6 +115,8 @@ class Game:
                 self.pending_evolve = options[k]
 
     def _player_out(self):
+        if s.FFA:
+            return False    # you respawn; Esc quits
         return self.world.done or self.player is None or not self.player.alive
 
     def _cycle_follow(self):
@@ -145,6 +150,10 @@ class Game:
         if self.player is not None and self.player.alive:
             controls[self.player.idx] = self._player_control()
         self.world.step(controls, dt)
+        for i, k in enumerate(self.world.kills):
+            self.total_kills[i] += k
+        if not self.followed.alive and s.FFA and self.followed is self.player:
+            return          # stay on your own tank: it respawns
         if not self.followed.alive:
             killer = self.followed.last_attacker
             alive = self.world.alive_tanks()
@@ -191,7 +200,8 @@ class Game:
                 t.draw(v, cam)
                 lvl = self.small.render(str(t.level), True, s.WHITE)
                 v.blit(lvl, lvl.get_rect(center=t.pos - cam))
-        self._draw_zone(v, cam)
+        if not s.FFA:
+            self._draw_zone(v, cam)
         if size == (s.SCREEN_WIDTH, s.SCREEN_HEIGHT):
             self.screen.blit(v, (0, 0))
         else:
@@ -199,7 +209,10 @@ class Game:
         self._draw_hud()
         self._draw_class_panel()
         self._draw_minimap()
-        if self.world.done or (self.player is not None and not self.player.alive):
+        if s.FFA:
+            if self.player is not None and not self.player.alive:
+                self._draw_respawn()
+        elif self.world.done or (self.player is not None and not self.player.alive):
             self._draw_end()
         pygame.display.flip()
 
@@ -246,8 +259,19 @@ class Game:
     def _draw_hud(self):
         w, t = self.world, self.followed
         alive = len(w.alive_tanks())
-        info = [f"Alive: {alive}/{w.n_tanks}", f"Time: {int(w.time)}s",
-                f"Kills: {t.kills}", f"FPS: {int(self.clock.get_fps())}"]
+        if s.FFA:
+            info = [f"Kills: {self.total_kills[t.idx]}", f"Deaths: {w.deaths[t.idx]}",
+                    f"Time: {int(w.time)}s", f"FPS: {int(self.clock.get_fps())}"]
+            board = sorted((x for x in w.tanks if x.alive), key=lambda x: -x.xp)[:5]
+            self.screen.blit(self.small.render("Top scores", True, s.WHITE), (s.SCREEN_WIDTH - 300, 16))
+            for k, x in enumerate(board):
+                who = "you" if x is self.player else f"tank {x.idx}"
+                line = f"{k + 1}. {who}  {int(x.xp)}  ({x.cls.name} {x.level})"
+                col = s.PLAYER_COLOR if x is self.player else s.WHITE
+                self.screen.blit(self.small.render(line, True, col), (s.SCREEN_WIDTH - 300, 36 + 18 * k))
+        else:
+            info = [f"Alive: {alive}/{w.n_tanks}", f"Time: {int(w.time)}s",
+                    f"Kills: {t.kills}", f"FPS: {int(self.clock.get_fps())}"]
         for k, line in enumerate(info):
             self.screen.blit(self.font.render(line, True, s.WHITE), (s.SCREEN_WIDTH - 140, 16 + 22 * k))
 
@@ -286,16 +310,31 @@ class Game:
         self.screen.blit(surf, (x0, y0))
         pygame.draw.rect(self.screen, s.WHITE, (x0, y0, m, m), 1)
         k = m / self.size
-        zc = self.world.zone_center
-        self.screen.set_clip((x0, y0, m, m))
-        pygame.draw.circle(self.screen, (230, 70, 70), (x0 + zc.x * k, y0 + zc.y * k),
-                           max(2, self.world.zone_radius * k), 1)
-        self.screen.set_clip(None)
+        if not s.FFA:
+            zc = self.world.zone_center
+            self.screen.set_clip((x0, y0, m, m))
+            pygame.draw.circle(self.screen, (230, 70, 70), (x0 + zc.x * k, y0 + zc.y * k),
+                               max(2, self.world.zone_radius * k), 1)
+            self.screen.set_clip(None)
         # Like diep, the minimap only shows yourself: enemies off screen stay hidden.
         t = self.followed
         if t.alive:
             color = s.PLAYER_COLOR if t is self.player else s.ENEMY_COLOR
             pygame.draw.circle(self.screen, color, (x0 + t.pos.x * k, y0 + t.pos.y * k), 4)
+
+    def _draw_respawn(self):
+        """FFA: who killed you and when you're back."""
+        overlay = pygame.Surface((s.SCREEN_WIDTH, 110), pygame.SRCALPHA)
+        overlay.fill((0, 0, 0, 150))
+        self.screen.blit(overlay, (0, s.SCREEN_HEIGHT / 2 - 75))
+        k = self.player.last_attacker
+        who = f"tank {k.idx} ({k.cls.name}, lvl {k.level})" if k is not None else "a shape"
+        text = self.big_font.render(f"Killed by {who}", True, s.WHITE)
+        self.screen.blit(text, text.get_rect(center=(s.SCREEN_WIDTH / 2, s.SCREEN_HEIGHT / 2 - 35)))
+        at = self.world.respawn_at[self.player.idx]
+        left = max(0.0, at - self.world.time) if at is not None else s.FFA_RESPAWN_DELAY
+        h = self.font.render(f"respawning in {left:.1f}s", True, s.WHITE)
+        self.screen.blit(h, h.get_rect(center=(s.SCREEN_WIDTH / 2, s.SCREEN_HEIGHT / 2 + 10)))
 
     def _draw_end(self):
         overlay = pygame.Surface((s.SCREEN_WIDTH, 140), pygame.SRCALPHA)

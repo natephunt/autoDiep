@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 from torch.distributions import Categorical, Normal
 
-from .br_env import N_EVOLVE, N_TARGETS, N_UPGRADE, OBS_DIM
+from .br_env import CLASSES, N_EVOLVE, N_TARGETS, N_UPGRADE, OBS_DIM
 
 NEG = -1e9
 
@@ -29,7 +29,9 @@ class BRPolicy(nn.Module):
         self.aim = nn.Linear(hidden, 1)
         self.shoot = nn.Linear(hidden, 2)
         self.upgrade = nn.Linear(hidden, N_UPGRADE)
-        self.evolve = nn.Linear(hidden, N_EVOLVE)
+        # No class head in no-classes mode, so pre-classes checkpoints (and
+        # their optimizer state) load as they are.
+        self.evolve = nn.Linear(hidden, N_EVOLVE) if CLASSES else None
         self.value = nn.Linear(hidden, 1)
         # Aim offset std, tanh-bounded to [~0.02, ~0.6] rad (see old network.py).
         self.log_std_min, self.log_std_max = -4.0, -0.5
@@ -37,6 +39,8 @@ class BRPolicy(nn.Module):
         self.aim_log_std_raw = nn.Parameter(torch.full((1,), math.atanh(frac * 2 - 1)))
         for head in (self.move_x, self.move_y, self.target, self.aim, self.shoot, self.upgrade,
                      self.evolve):
+            if head is None:
+                continue
             nn.init.orthogonal_(head.weight, gain=0.01)
             nn.init.zeros_(head.bias)
         nn.init.orthogonal_(self.value.weight, gain=1.0)
@@ -68,6 +72,8 @@ class BRPolicy(nn.Module):
         return d, self.value(self.value_trunk(obs)).squeeze(-1)
 
     def _evolve_dist(self, z, emask):
+        if self.evolve is None:   # only "stay" is ever on offer
+            return Categorical(logits=torch.zeros_like(emask).masked_fill(emask < 0.5, NEG))
         logits = self.evolve(z).masked_fill(emask < 0.5, NEG)
         if self.evolve_eps <= 0:
             return Categorical(logits=logits)
@@ -121,3 +127,91 @@ ACTION_KEYS = ("move_x", "move_y", "target", "aim", "shoot", "upgrade", "evolve"
 def actions_to_array(a):
     """dict of (n,) tensors -> (n, 7) float numpy array for the env."""
     return torch.stack([a[k].float() for k in ACTION_KEYS], dim=-1).cpu().numpy()
+
+
+# ---------------------------------------------------------------------------
+# Per-class ("multi-head") network: the first layer is shared (perception is
+# the same for every class), then each class has its own second hidden layer
+# and its own outputs, for both the policy and the value network. A tank uses
+# the expert of the class in its observation (self class one-hot).
+
+HEAD_KEYS = ("move_x", "move_y", "target", "aim", "shoot", "upgrade")
+HEAD_SIZES = (3, 3, N_TARGETS, 1, 2, N_UPGRADE)
+N_HEAD_OUT = sum(HEAD_SIZES)
+
+
+class BRPolicyPerClass(BRPolicy):
+    def __init__(self, obs_dim=OBS_DIM, hidden=256, n_classes=None):
+        super().__init__(obs_dim, hidden)
+        from .br_env import N_STATS
+        from game.tanks import N_CLASSES
+        C = n_classes or N_CLASSES
+        self.n_classes, self.cls_at = C, N_STATS + 17   # self class one-hot position
+        H = hidden
+        # The dense layers the experts replace stay in the module (so a
+        # dense checkpoint converts in place) but are unused.
+        self.x_w2 = nn.Parameter(torch.zeros(C, H, H))
+        self.x_b2 = nn.Parameter(torch.zeros(C, H))
+        self.x_wh = nn.Parameter(torch.zeros(C, N_HEAD_OUT, H))
+        self.x_bh = nn.Parameter(torch.zeros(C, N_HEAD_OUT))
+        self.xv_w2 = nn.Parameter(torch.zeros(C, H, H))
+        self.xv_b2 = nn.Parameter(torch.zeros(C, H))
+        self.xv_wh = nn.Parameter(torch.zeros(C, 1, H))
+        self.xv_bh = nn.Parameter(torch.zeros(C, 1))
+        self.x_aim_log_std_raw = nn.Parameter(torch.zeros(C, 1))
+        self.copy_dense_into_experts()
+
+    @torch.no_grad()
+    def copy_dense_into_experts(self):
+        """Every class expert = the dense network's second layer and heads."""
+        wh = torch.cat([getattr(self, k).weight for k in HEAD_KEYS])
+        bh = torch.cat([getattr(self, k).bias for k in HEAD_KEYS])
+        for c in range(self.n_classes):
+            self.x_w2[c] = self.trunk[2].weight
+            self.x_b2[c] = self.trunk[2].bias
+            self.x_wh[c] = wh
+            self.x_bh[c] = bh
+            self.xv_w2[c] = self.value_trunk[2].weight
+            self.xv_b2[c] = self.value_trunk[2].bias
+            self.xv_wh[c] = self.value.weight
+            self.xv_bh[c] = self.value.bias
+            self.x_aim_log_std_raw[c] = self.aim_log_std_raw
+
+    def aim_std(self, cls=None):
+        raw = self.x_aim_log_std_raw[:, 0] if cls is None else self.x_aim_log_std_raw[cls, 0]
+        frac = (torch.tanh(raw) + 1) * 0.5
+        std = (self.log_std_min + frac * (self.log_std_max - self.log_std_min)).exp()
+        return std.mean().reshape(1) if cls is None else std
+
+    def _expert(self, z1, cls, w2, b2, wh, bh):
+        rows = torch.arange(z1.shape[0])
+        z = torch.tanh(torch.einsum("bh,cgh->bcg", z1, w2) + b2)[rows, cls]
+        return z, (torch.einsum("bh,coh->bco", z, wh) + bh)[rows, cls]
+
+    def _dists(self, obs, tmask, umask):
+        cls = obs[:, self.cls_at:self.cls_at + self.n_classes].argmax(-1)
+        z1 = torch.tanh(self.trunk[0](obs))
+        z, out = self._expert(z1, cls, self.x_w2, self.x_b2, self.x_wh, self.x_bh)
+        parts = dict(zip(HEAD_KEYS, out.split(HEAD_SIZES, dim=-1)))
+        emask, umask = umask[:, N_UPGRADE:], umask[:, :N_UPGRADE]
+        d = {
+            "move_x": Categorical(logits=parts["move_x"]),
+            "move_y": Categorical(logits=parts["move_y"]),
+            "target": Categorical(logits=parts["target"].masked_fill(tmask < 0.5, NEG)),
+            "aim": Normal(parts["aim"].squeeze(-1), self.aim_std(cls)),
+            "shoot": Categorical(logits=parts["shoot"]),
+            "upgrade": Categorical(logits=parts["upgrade"].masked_fill(umask < 0.5, NEG)),
+            "evolve": self._evolve_dist(z, emask),
+        }
+        v1 = torch.tanh(self.value_trunk[0](obs))
+        _, value = self._expert(v1, cls, self.xv_w2, self.xv_b2, self.xv_wh, self.xv_bh)
+        return d, value.squeeze(-1)
+
+
+def policy_from_state_dict(sd):
+    """The right network class and size for a saved model state dict."""
+    hidden, obs_dim = sd["trunk.0.weight"].shape
+    cls = BRPolicyPerClass if "x_w2" in sd else BRPolicy
+    net = cls(obs_dim=obs_dim, hidden=hidden)
+    net.load_state_dict(sd)
+    return net
