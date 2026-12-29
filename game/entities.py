@@ -4,7 +4,9 @@ import random
 import pygame
 
 from . import settings as s
-from .tanks import TANKS, TIER_LEVELS
+from .tanks import TANKS, TIER_LEVELS, BarrelDef
+
+NO_GUN = BarrelDef()   # stands in for the main barrel of gunless classes (Smasher)
 
 
 def clamp(value, lo, hi):
@@ -58,19 +60,26 @@ class Bullet(Entity):
         super().__init__(pos, radius, color, hp)
         self.heading = pygame.Vector2(heading)
         self.accel = (20 + 3 * st[3]) * bdef.speed
-        # diep launch speed: accel + 30 - rand * scatter
-        self.velocity = self.heading * ((self.accel + 30 - jitter * bdef.scatter) * s.VU)
+        # diep launch speed: accel + 30 - rand * scatter (traps: accel / 2 + 30;
+        # drones: a third of the bullet's)
+        launch = (self.accel / 2 if bdef.trap else self.accel) + 30 - jitter * bdef.scatter
+        if bdef.drone:
+            launch /= 3
+        self.velocity = self.heading * (launch * s.VU)
         self.damage = (7 + 3 * st[5]) * bdef.damage * s.HP_SCALE      # per tick of contact
-        self.push = (7 / 3 + st[5]) * bdef.damage
-        self.absorb = 1.0
+        # diep pushFactor / absorbtionFactor (drones push a flat 4)
+        self.push = 4.0 if bdef.drone else (7 / 3 + st[5]) * bdef.damage * bdef.absorb
+        self.absorb = bdef.absorb
         self.owner = owner
         self.age = 0.0
         self.life = s.DIEP_BULLET_LIFE * bdef.life
         self.arena_size = arena_size
+        self.trap = bdef.trap
 
     def update(self, dt):
         k = ticks(dt)
-        self.velocity += self.heading * (0.1 * self.accel * s.VU * k)
+        if not self.trap:
+            self.velocity += self.heading * (0.1 * self.accel * s.VU * k)
         self.pos += self.velocity * dt
         self.velocity *= s.FRICTION ** k
         self.age += dt
@@ -82,8 +91,68 @@ class Bullet(Entity):
 
     def draw(self, surf, cam_offset):
         p = self.pos - cam_offset
+        if self.trap:     # three-pointed star
+            a0 = math.atan2(self.heading.y, self.heading.x)
+            pts = []
+            for i in range(6):
+                r = self.radius * (1.3 if i % 2 == 0 else 0.5)
+                a = a0 + i * math.pi / 3
+                pts.append((p.x + r * math.cos(a), p.y + r * math.sin(a)))
+            pygame.draw.polygon(surf, self.color, pts)
+            pygame.draw.polygon(surf, s.BLACK, pts, 1)
+            return
         pygame.draw.circle(surf, self.color, p, self.radius)
         pygame.draw.circle(surf, s.BLACK, p, self.radius, 1)
+
+
+class Drone(Bullet):
+    """Overseer drone (diepcustom Drone.ts): lives until killed (or its
+    owner dies), thrusts toward its owner's drone_goal while the owner holds
+    fire. Otherwise its AI goes for the nearest tank or shape within 900
+    diep units of the owner (the world lists them in owner.drone_prey), and
+    with nothing there it circles the owner. Takes full damage from bullets
+    (diep damage multiplier 1, not a bullet's 0.25)."""
+
+    ORBIT = 3.0          # orbit radius, in owner radii
+    AI_RANGE = 900 * s.UNIT
+
+    def __init__(self, *a, barrel=0, **k):
+        super().__init__(*a, **k)
+        self.home = self.owner.drones     # a respawned owner gets a new list
+        self.barrel = barrel              # spawner index (each holds drone_count)
+        self.phase = self.owner.rng.uniform(0, 2 * math.pi)
+
+    def update(self, dt):
+        o = self.owner
+        if not o.alive or o.drones is not self.home:
+            self.alive = False
+            return
+        k = ticks(dt)
+        self.age += dt
+        goal = o.drone_goal
+        if goal is None and o.drone_prey:
+            goal = min(o.drone_prey, key=lambda e: e.pos.distance_squared_to(self.pos)).pos
+        if goal is None:
+            a = self.phase + self.age * 1.2
+            goal = o.pos + pygame.Vector2(math.cos(a), math.sin(a)) * (o.radius * self.ORBIT)
+        to = goal - self.pos
+        if to.length_squared() > 1:
+            self.heading = to.normalize()
+        self.velocity += self.heading * (0.1 * self.accel * s.VU * k)
+        self.pos += self.velocity * dt
+        self.velocity *= s.FRICTION ** k
+        width, height = self.arena_size or (s.WORLD_WIDTH, s.WORLD_HEIGHT)
+        self.pos.x = clamp(self.pos.x, 0, width)
+        self.pos.y = clamp(self.pos.y, 0, height)
+
+    def draw(self, surf, cam_offset):
+        p = self.pos - cam_offset
+        d = self.heading
+        side = pygame.Vector2(-d.y, d.x)
+        r = self.radius * 1.2
+        pts = [p + d * r, p - d * r * 0.6 + side * r * 0.85, p - d * r * 0.6 - side * r * 0.85]
+        pygame.draw.polygon(surf, self.color, pts)
+        pygame.draw.polygon(surf, s.BLACK, pts, 1)
 
 
 def bullet_travel(accel, t):
@@ -164,6 +233,10 @@ class Tank(Entity):
         self.stats = [0] * len(s.STAT_NAMES)
         self.kills = 0
         self.rng = random
+        self.drones = []         # this life's drones (Overseer)
+        self.drone_goal = None   # where drones head; set by the world each frame
+        self.drone_prey = []     # drone AI targets near this tank; set by the world each frame
+        self.class_path = None   # bots: classes to evolve along on their own (World.set_class_path)
         self.set_class("Basic")
         # (width, height) of the playable area this tank is confined to.
         # None means "use the main game's full WORLD_WIDTH/HEIGHT".
@@ -176,7 +249,7 @@ class Tank(Entity):
         self.score = int(self.xp)
         while self.level < s.MAX_LEVEL and self.xp >= s.xp_for_level(self.level + 1):
             self.level += 1
-            self.stat_points += 1
+            self.stat_points += s.stat_point_at(self.level)
             self._refresh_max_hp()
 
     # ---------- classes ----------
@@ -212,7 +285,11 @@ class Tank(Entity):
         return s.VIEW_HALF_W * k, s.VIEW_HALF_H * k
 
     def can_upgrade(self, stat):
-        return self.stat_points > 0 and self.stats[stat] < s.STAT_MAX
+        return self.stat_points > 0 and self.stats[stat] < self.stat_cap(stat)
+
+    def stat_cap(self, stat):
+        caps = self.cls.stat_max
+        return s.STAT_MAX if caps is None else caps[stat]
 
     def upgrade(self, stat):
         if not self.can_upgrade(stat):
@@ -239,12 +316,16 @@ class Tank(Entity):
         return (5 + self.stats[2]) * s.HP_SCALE
 
     @property
+    def main_barrel(self):
+        return self.cls.barrels[0] if self.cls.barrels else NO_GUN
+
+    @property
     def bullet_accel(self):  # main barrel, diep units/tick; cruise ~0.95x this
-        return (20 + 3 * self.stats[3]) * self.cls.barrels[0].bullet.speed
+        return (20 + 3 * self.stats[3]) * self.main_barrel.bullet.speed
 
     @property
     def bullet_radius(self):  # main barrel, px
-        b = self.cls.barrels[0]
+        b = self.main_barrel
         return b.width / 2 * b.bullet.size_ratio * s.UNIT * self.scale
 
     @property
@@ -311,9 +392,22 @@ class Tank(Entity):
         bullets fired. Call every frame, trigger held or not."""
         out = []
         period = self.reload_time
+        if self.cls.max_drones:
+            self.drones[:] = [d for d in self.drones if d.alive]   # in place: drones hold this list
         for i, bd in enumerate(self.cls.barrels):
             r = period * bd.reload
             pos = r if self.barrel_pos[i] is None else self.barrel_pos[i]
+            if bd.bullet.drone:            # spawners run by themselves, up to drone_count each
+                if sum(d.barrel == i for d in self.drones) >= bd.drone_count:
+                    self.barrel_pos[i] = min(pos + dt, r)
+                    continue
+                if pos >= r * (1 + bd.delay):
+                    d = self._shoot_barrel(bd, i)
+                    self.drones.append(d)
+                    out.append(d)
+                    pos = r * bd.delay
+                self.barrel_pos[i] = pos + dt
+                continue
             if pos >= r and not trigger:
                 pos = r
             elif pos >= r * (1 + bd.delay):
@@ -322,7 +416,7 @@ class Tank(Entity):
             self.barrel_pos[i] = pos + dt
         return out
 
-    def _shoot_barrel(self, bd):
+    def _shoot_barrel(self, bd, index=0):
         rng = self.rng
         scatter = math.radians(bd.bullet.scatter * 10 * (rng.random() - 0.5))
         ang = self.angle + bd.angle + scatter
@@ -331,8 +425,10 @@ class Tank(Entity):
         k = s.UNIT * self.scale
         tip = self.pos + direction * (bd.length * k) + side * (bd.offset * k)
         self.velocity -= direction * (bd.recoil * 2 * s.VU)
-        return Bullet(tip, direction, self, bd.bullet, bd.width / 2 * bd.bullet.size_ratio * k,
-                      self.bullet_color, arena_size=self.arena_size, jitter=rng.random())
+        extra = {"barrel": index} if bd.bullet.drone else {}
+        cls = Drone if bd.bullet.drone else Bullet
+        return cls(tip, direction, self, bd.bullet, bd.width / 2 * bd.bullet.size_ratio * k,
+                   self.bullet_color, arena_size=self.arena_size, jitter=rng.random(), **extra)
 
     def shoot(self):
         """Legacy single-shot helper (old 1v1 code): fire if ready."""
@@ -342,6 +438,11 @@ class Tank(Entity):
     def draw(self, surf, cam_offset):
         p = self.pos - cam_offset
         k = s.UNIT * self.scale
+        if not self.cls.barrels:     # Smasher: spiked hexagon base
+            pts = [(p.x + self.radius * 1.15 * math.cos(self.angle + i * math.pi / 3),
+                    p.y + self.radius * 1.15 * math.sin(self.angle + i * math.pi / 3)) for i in range(6)]
+            pygame.draw.polygon(surf, (85, 85, 85), pts)
+            pygame.draw.polygon(surf, s.BLACK, pts, 2)
         for bd in self.cls.barrels:
             ang = self.angle + bd.angle
             d = pygame.Vector2(math.cos(ang), math.sin(ang))
@@ -353,6 +454,11 @@ class Tank(Entity):
             poly = [base + side * w0, base - side * w0, tip - side * w1, tip + side * w1]
             pygame.draw.polygon(surf, self.barrel_color, poly)
             pygame.draw.polygon(surf, s.BLACK, poly, 2)
+            if bd.launcher:           # trap launcher: flares out past the barrel
+                tip2 = tip + d * (24 * k)
+                poly = [tip + side * w0, tip - side * w0, tip2 - side * w0 * 1.6, tip2 + side * w0 * 1.6]
+                pygame.draw.polygon(surf, self.barrel_color, poly)
+                pygame.draw.polygon(surf, s.BLACK, poly, 2)
 
         pygame.draw.circle(surf, self.color, p, self.radius)
         pygame.draw.circle(surf, s.BLACK, p, self.radius, 2)

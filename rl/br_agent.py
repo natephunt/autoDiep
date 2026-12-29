@@ -40,10 +40,13 @@ class PolicyBots:
         # Class picks: random unless the checkpoint's run learned to choose
         # (br_train stores play_evolve_eps in every checkpoint).
         self.net.evolve_eps = ck_play_eps
+        self.class_path = ck.get("class_path")   # class specialists evolve along their path
         self.deterministic = deterministic
 
     def reset(self, world, indices):
         self.indices = list(indices)
+        for i in self.indices:
+            world.set_class_path(i, self.class_path)
         self.frame = 0
         self.actions, self.angles = {}, {}
 

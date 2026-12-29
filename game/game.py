@@ -8,6 +8,7 @@ Controls:
   Z X C V         pick a class when offered (or click its box)
   Tab             cycle spectated tank (after you die / in spectate mode)
   Space           new match (after you die or the match ends)
+  P               pause / resume (nothing is recorded while paused)
   Esc             quit
 """
 
@@ -22,7 +23,7 @@ from .entities import clamp
 from .world import Control, World
 
 ACTION_REPEAT = 4  # bots decide every 4 frames, same as RL training
-CLASS_KEYS = [pygame.K_z, pygame.K_x, pygame.K_c, pygame.K_v]
+CLASS_KEYS = [pygame.K_z, pygame.K_x, pygame.K_c, pygame.K_v, pygame.K_b]
 STAT_COLORS = [(240, 180, 130), (240, 120, 220), (160, 100, 240), (100, 140, 240),
                (240, 220, 100), (240, 100, 100), (130, 240, 100), (100, 240, 240)]
 
@@ -42,7 +43,7 @@ class ScriptedBots:
 
 
 class Game:
-    def __init__(self, bots=None, spectate=False):
+    def __init__(self, bots=None, spectate=False, recorder=None):
         pygame.init()
         pygame.display.set_caption("autoDiep - " + ("free-for-all" if s.FFA else "battle royale"))
         self.screen = pygame.display.set_mode((s.SCREEN_WIDTH, s.SCREEN_HEIGHT))
@@ -52,12 +53,16 @@ class Game:
         self.big_font = pygame.font.SysFont("arial", 48, bold=True)
         self.bots = bots or ScriptedBots()
         self.spectate = spectate  # True: every tank is a bot, you just watch
+        self.recorder = recorder  # rlTransformer.data.Recorder: saves what you do, for training
         self.running = True
         self.new_match()
 
     # ---------- setup ----------
 
     def new_match(self):
+        if self.recorder:
+            self.recorder.save()
+        self.paused = False
         self.world = World(time_limit=None)      # FFA: endless (ignored in battle royale)
         self.total_kills = [0] * self.world.n_tanks
         self.size = self.world.size
@@ -81,10 +86,12 @@ class Game:
             self.clock.tick(s.FPS)
             dt = 1.0 / s.FPS  # fixed step: identical physics to training
             self._handle_events()
-            if not self.world.done:
+            if not self.world.done and not self.paused:
                 self._update(dt)
             self._update_camera(dt)
             self._draw()
+        if self.recorder:
+            self.recorder.save()
         pygame.quit()
         sys.exit()
 
@@ -97,6 +104,8 @@ class Game:
                     self.running = False
                 elif pygame.K_1 <= event.key <= pygame.K_8:
                     self.pending_upgrade = event.key - pygame.K_1
+                elif event.key == pygame.K_p:
+                    self.paused = not self.paused
                 elif event.key == pygame.K_TAB:
                     self._cycle_follow()
                 elif event.key == pygame.K_SPACE and self._player_out():
@@ -141,7 +150,7 @@ class Game:
         on_panel = any(r.collidepoint(mouse) for r, _ in self.class_boxes)
         return Control(move=(move.x, move.y), angle=angle,
                        shoot=pygame.mouse.get_pressed()[0] and not on_panel,
-                       upgrade=upgrade, evolve=evolve)
+                       upgrade=upgrade, evolve=evolve, aim=world_mouse)
 
     def _update(self, dt):
         controls = [None] * self.world.n_tanks
@@ -149,6 +158,8 @@ class Game:
             controls[i] = c
         if self.player is not None and self.player.alive:
             controls[self.player.idx] = self._player_control()
+        if self.recorder:
+            self.recorder.step(self.world, self.player, controls[self.player.idx])
         self.world.step(controls, dt)
         for i, k in enumerate(self.world.kills):
             self.total_kills[i] += k
@@ -214,6 +225,9 @@ class Game:
                 self._draw_respawn()
         elif self.world.done or (self.player is not None and not self.player.alive):
             self._draw_end()
+        if self.paused:
+            text = self.big_font.render("Paused - press P", True, s.WHITE)
+            self.screen.blit(text, text.get_rect(center=(s.SCREEN_WIDTH / 2, 120)))
         pygame.display.flip()
 
     def _draw_grid(self, v, cam):
@@ -244,7 +258,7 @@ class Game:
             pygame.draw.rect(self.screen, s.WHITE, rect, 2, border_radius=6)
             label = self.small.render(name, True, s.WHITE)
             self.screen.blit(label, label.get_rect(center=(rect.centerx, rect.centery - 7)))
-            key = self.small.render(f"[{'ZXCV'[k]}]", True, (220, 220, 220))
+            key = self.small.render(f"[{'ZXCVB'[k]}]", True, (220, 220, 220))
             self.screen.blit(key, key.get_rect(center=(rect.centerx, rect.centery + 10)))
             self.class_boxes.append((rect, name))
 

@@ -210,6 +210,9 @@ class BRPolicyPerClass(BRPolicy):
 
 def policy_from_state_dict(sd):
     """The right network class and size for a saved model state dict."""
+    if "x_w2" not in sd:          # older observation layouts (fewer classes) still load
+        from .br_warmstart import adapt
+        sd = adapt(sd)
     hidden, obs_dim = sd["trunk.0.weight"].shape
     cls = BRPolicyPerClass if "x_w2" in sd else BRPolicy
     net = cls(obs_dim=obs_dim, hidden=hidden)

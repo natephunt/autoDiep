@@ -57,6 +57,9 @@ def parse_args():
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--sync", action="store_true",
                    help="collect and update in turn instead of overlapping them")
+    p.add_argument("--hidden", type=int, default=None,
+                   help="units per hidden layer for a new run (default: --init-from's, else 256); "
+                        "a bigger size grows the start weights without changing what they compute")
     p.add_argument("--arch", choices=["dense", "per-class"], default=None,
                    help="new run only: per-class = shared first layer, then a separate "
                         "hidden layer + outputs per class. Default: same as --init-from's "
@@ -71,22 +74,36 @@ def parse_args():
     # snapshot of this run; only the remaining tanks are trained.
     p.add_argument("--scripted-slots", type=int, default=0)
     p.add_argument("--old-slots", type=int, default=0)
+    p.add_argument("--critic-warmup", type=int, default=0,
+                   help="train only the value net for this many steps of the run (policy frozen): "
+                        "warm starts under changed rules/rewards otherwise get big early policy "
+                        "updates from a miscalibrated critic")
     p.add_argument("--herders", type=int, default=0,
                    help="of each mixed match's scripted bots, this many try to push their "
                         "target out of the zone (training only; evaluation bots never herd)")
     p.add_argument("--selfplay-share", type=float, default=0.0,
                    help="fraction of matches with no scripted / old opponents")
+    p.add_argument("--opponent-pool", default=None,
+                   help="comma-separated checkpoints that old-opponent slots sometimes use "
+                        "instead of this run's own snapshots (league play)")
+    p.add_argument("--pool-share", type=float, default=0.5,
+                   help="chance each old-opponent refresh picks from --opponent-pool")
+    p.add_argument("--class-path", default=None,
+                   help="comma-separated classes (e.g. 'Twin,Triple Shot,Triplet'): the trained "
+                        "slots evolve along this path on their own, making a class specialist; "
+                        "old-opponent slots still pick their own classes")
     p.add_argument("--old-min-age", type=int, default=2_000_000,
                    help="old opponents are snapshots at least this many steps old")
     return p.parse_args()
 
 
 PLAY_EVOLVE_EPS = 1.0   # set in main(): how this run's checkpoints pick classes when played
+CLASS_PATH = None       # set in main(): --class-path as a list, saved in every checkpoint
 
 
 def save(net, opt, timesteps, run_dir):
     payload = {"model": net.state_dict(), "optimizer": opt.state_dict(), "timesteps": timesteps,
-               "play_evolve_eps": PLAY_EVOLVE_EPS}
+               "play_evolve_eps": PLAY_EVOLVE_EPS, "class_path": CLASS_PATH}
     torch.save(payload, os.path.join(run_dir, "latest.pt"))
     torch.save(payload, os.path.join(run_dir, f"step_{timesteps}.pt"))
 
@@ -156,8 +173,11 @@ def collect(actor, env, state, T, old=None, old_rows=None, is_trained=None):
 
 
 def main():
-    global PLAY_EVOLVE_EPS
+    global PLAY_EVOLVE_EPS, CLASS_PATH
     args = parse_args()
+    if args.class_path:
+        CLASS_PATH = [c.strip() for c in args.class_path.split(",")]
+        assert all(c in CLASS_NAMES for c in CLASS_PATH), CLASS_PATH
     # Runs that train the class choice (--evolve-eps-final < 1) are played
     # with the policy's own pick; the rest pick classes at random.
     PLAY_EVOLVE_EPS = 1.0 if args.evolve_eps_final >= 1.0 else 0.0
@@ -177,7 +197,11 @@ def main():
         run_dir = os.path.join("checkpoints", args.run_name or "br_" + new_run_name())
         sd = load_or_widen(args.init_from) if args.init_from else None
         arch = args.arch or ("per-class" if sd is not None and "x_w2" in sd else "dense")
-        net = BRPolicyPerClass() if arch == "per-class" else BRPolicy()
+        if sd is not None and arch == "dense" and args.hidden:
+            from .br_warmstart import grow_hidden
+            sd = grow_hidden(sd, args.hidden)
+        hidden = sd["trunk.0.weight"].shape[0] if sd is not None else (args.hidden or 256)
+        net = BRPolicyPerClass() if arch == "per-class" else BRPolicy(hidden=hidden)
         if sd is not None:
             if isinstance(net, BRPolicyPerClass) and "x_w2" not in sd:
                 net.load_state_dict(sd, strict=False)   # dense -> every class expert
@@ -200,7 +224,8 @@ def main():
     scripted_slots = tuple(range(10 - S, 10))
     old_slots = tuple(range(10 - S - O, 10 - S))
     env = VecBR(args.workers, args.matches_per_worker, seed=args.seed,
-                scripted=[scripted_slots if mx else () for mx in mixed], herders=args.herders)
+                scripted=[scripted_slots if mx else () for mx in mixed], herders=args.herders,
+                class_paths={sl: CLASS_PATH for sl in range(10 - S - O)} if CLASS_PATH else None)
     old_rows = torch.as_tensor([m * 10 + sl for m in range(n_matches) if mixed[m] for sl in old_slots],
                                dtype=torch.long)
     print(f"{n_matches} matches: {n_self} self-play, {n_matches - n_self} with "
@@ -217,8 +242,21 @@ def main():
 
     old_net = same_arch() if O else None
 
+    ext_pool = [p for p in (args.opponent_pool or "").split(",") if p]
+
     def refresh_old():
-        """Load a random snapshot of this run at least --old-min-age old."""
+        """Load a random snapshot of this run at least --old-min-age old, or
+        (with probability --pool-share) one of the --opponent-pool
+        checkpoints, which then picks classes the way it was trained to."""
+        nonlocal old_net
+        if ext_pool and random.random() < args.pool_share:
+            path = random.choice(ext_pool)
+            ck = torch.load(path, map_location="cpu", weights_only=False)
+            old_net = policy_from_state_dict(ck["model"])
+            old_net.evolve_eps = ck.get("play_evolve_eps", 1.0)
+            return path
+        if type(old_net) is not type(net) or old_net.trunk[0].weight.shape != net.trunk[0].weight.shape:
+            old_net = same_arch()
         pool = []
         for fn in os.listdir(run_dir):
             if fn.startswith("step_") and fn.endswith(".pt"):
@@ -373,7 +411,10 @@ def main():
                 pl = -(is_w[mb] * torch.min(ratio * adv_mb,
                                             ratio.clamp(1 - args.clip, 1 + args.clip) * adv_mb)).mean()
                 vl = nn.functional.mse_loss(value, f_ret[mb])
-                loss = pl + 0.5 * vl - ent_coef * ent.mean()
+                if timesteps < args.critic_warmup:
+                    loss = 0.5 * vl      # warm-up: policy frozen, only the value net learns
+                else:
+                    loss = pl + 0.5 * vl - ent_coef * ent.mean()
                 opt.zero_grad()
                 loss.backward()
                 nn.utils.clip_grad_norm_(net.parameters(), 0.5)

@@ -29,7 +29,13 @@ def load(path):
     ck = torch.load(path, map_location="cpu", weights_only=False)
     net = policy_from_state_dict(ck["model"])
     net.evolve_eps = ck.get("play_evolve_eps", 1.0)   # random classes unless the run learned to pick
+    net.class_path = ck.get("class_path")              # class specialists: the path they play
     return net
+
+
+def paths_for(net_for_slot):
+    """{slot: class path} for the slots whose checkpoint plays a fixed path."""
+    return {sl: net_for_slot(sl).class_path for sl in range(10) if net_for_slot(sl).class_path}
 
 
 def play(net_for_slot, env, n_eps):
@@ -138,13 +144,38 @@ def ffa_vs_bots(path, rounds=2, workers=10, seed=7_000_000):
             "life": float(np.mean([e["length"] for e in mine])), "lives": len(mine)}
 
 
+def ffa_vs_pool(new_path, pool_paths, rounds=2, workers=10, seed=8_500_000):
+    """5 NEW tanks vs 5 tanks drawn from a pool of other checkpoints (slot
+    5 + k plays pool[k % len(pool)]), `rounds` x `workers` complete FFA
+    worlds. FFA strength isn't transitive (A beats B beats C beats A
+    happens), so a mixed lobby is a steadier yardstick than one rival.
+    ratio = NEW K/D / pool K/D; per_opp = NEW K/D vs each pool member's K/D."""
+    new = load(new_path)
+    pool = [load(p) for p in pool_paths]
+    pick = lambda sl: new if sl < 5 else pool[(sl - 5) % len(pool)]
+    env = VecBR(workers, 1, seed=seed, class_paths=paths_for(pick))
+    try:
+        eps = _ffa_play(pick, env, rounds)
+    finally:
+        env.close()
+    n = [e for e in eps if e["slot"] < 5]
+    o = [e for e in eps if e["slot"] >= 5]
+    per = {p: _kd([e for e in o if (e["slot"] - 5) % len(pool) == k])
+           for k, p in enumerate(pool_paths)}
+    return {"new_kd": _kd(n), "pool_kd": _kd(o), "ratio": _kd(n) / max(1e-6, _kd(o)),
+            "new_wall": float(np.mean([e["wall"] for e in n])),
+            "new_level": float(np.mean([e["level"] for e in n])),
+            "per_opp": {p: _kd(n) / max(1e-6, v) for p, v in per.items()}, "lives": len(eps)}
+
+
 def ffa_head_to_head(new_path, old_path, rounds=2, workers=10, seed=8_000_000):
     """5 NEW vs 5 OLD tanks per world, `rounds` x `workers` complete FFA
     worlds; each side's K/D. ratio = NEW K/D / OLD K/D (1.0 = equal)."""
     new, old = load(new_path), load(old_path)
-    env = VecBR(workers, 1, seed=seed)
+    pick = lambda sl: new if sl < 5 else old
+    env = VecBR(workers, 1, seed=seed, class_paths=paths_for(pick))
     try:
-        eps = _ffa_play(lambda sl: new if sl < 5 else old, env, rounds)
+        eps = _ffa_play(pick, env, rounds)
     finally:
         env.close()
     n = [e for e in eps if e["slot"] < 5]

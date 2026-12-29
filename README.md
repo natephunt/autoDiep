@@ -1,7 +1,10 @@
 # autoDiep
 
 A 10-tank diep.io-style battle royale (no respawns, shrinking zone, stat
-upgrades, tier-2 classes at level 7) with bots trained by PPO self-play.
+upgrades, tier-2 classes at level 7, tier-3 at level 14: bullet classes,
+Trapper, Smasher and Overseer, whose drones follow your mouse while you hold
+fire; tier 4 at 20, with diep's 15/30/45 in free-for-all) with bots trained by
+PPO self-play. There is also a free-for-all mode with respawns (section 2b).
 
 Everything here runs offline: the game, training, evaluation and the
 status tools only need the local `venv/`. All commands are run from the
@@ -26,7 +29,7 @@ With no `--checkpoint`, the game uses `checkpoints/best.pt`, the best
 checkpoint of every experiment so far (see `checkpoints/best.json`). If
 that doesn't exist, it uses the newest `checkpoints/br_*` run's `best.pt`,
 then its `latest.pt`. Controls are listed at the top
-of `game/game.py`. In game, Z/X/C/V or clicking a box picks a class at
+of `game/game.py`. In game, Z/X/C/V/B or clicking a box picks a class at
 level 7.
 
 If a checkpoint was trained on an older input layout, the game prints
@@ -153,10 +156,11 @@ two bots hiding from each other both "won" in self-play. v2 fixes both:
   any tank in about 17 s, whatever its level;
 - at the time cap, survivors are ranked by health.
 
-Experiment `j` trains under v2 (plus winner bonus 12/6/4 and gamma 0.999).
-v2 scores aren't comparable to v1 scores, so v2 keeps its own best,
-`checkpoints/best_v2.pt` / `best_v2.json`. Once that file exists, `main.py`
-uses v2 rules and the v2 bots by default (`--rules v1` for the old rules).
+v2 isn't used for now: the bots are headed for FFA, which has no zone. The
+switch, plus the "herding" scripted bots (`--herders`) and the zone-margin
+reward (`ZONE_MARGIN_C`), stay in the code, off by default. Under v2, the
+pipeline keeps a separate best (`checkpoints/best_v2.pt`), and `main.py` uses
+v2 automatically once that file exists.
 
 ---
 
@@ -166,16 +170,29 @@ uses v2 rules and the v2 bots by default (`--rules v1` for the old rules).
 closer to diep's FFA. Battle royale stays the default, and its experiments
 are unaffected.
 
-- **Map and respawns:** no zone, a map 3400 px across (about 2× the area)
-  with 2× the shapes. Dead tanks respawn after 2 s as a level-1 Basic, at
-  the spot farthest from living tanks.
+- **Leveling like diep:** max level 45 with diep's xp table (level 15 =
+  788 xp, 30 = 6185, 45 = 23536), a stat point every level up to 28 and
+  every 3rd after (33 in all), and upgrades at 15 / 30 / 45. Tier 4 adds
+  Triplet (Triple Shot), Ranger (Assassin), Streamliner (Hunter) and
+  Annihilator (Destroyer). (Battle royale keeps its compressed 20 levels.)
+  Every class matches diepcustom's `TankDefinitions.json` field by field.
+  The same goes for traps (24 s, launched at half speed) and drones (4 per
+  spawner; they go for the nearest tank or shape within 900 diep units
+  when you aren't steering them).
+- **Kills and respawns like diep:** a kill gives the score of the victim's
+  level (killing a 45 is worth 23536 xp). You respawn after 2 s as a Basic
+  at `min(level − 1, ⌊√level × 3.28⌋)` (45 → 22, 30 → 17), at the spot
+  farthest from living tanks. The map has no zone, is 3400 px across
+  (about 2× the area) and has 2× the shapes.
 - **Length:** training worlds reset every 5 minutes; the playable game is
   endless.
 - **Rewards** (`rl/br_env.py`, the `if s.FFA:` block): kills, deaths and
   damage dominate, and both kills and deaths scale with level, so a
   high-level tank has a lot to protect and a low-level one little to lose:
-  - kill `+4 + 0.5 × victim level`;
-  - death `−(2 + 0.5 × your level)`;
+  - kill `+4 + 0.22 × victim level`;
+  - death `−(2 + 0.22 × your level)` (0.5 per level when levels went to 20);
+  - wall `−0.01` per decision touching the arena wall, fading to 0 at
+    150 px in (bots had learned to camp the walls);
   - damage `+3` per enemy health bar;
   - health curve as in battle royale;
   - xp `0.004` (5× less);
@@ -200,6 +217,18 @@ caffeinate -is ./venv/bin/python -m rl.br_pipeline ffa1          # FFA training 
 AUTODIEP_MODE=ffa ./venv/bin/python -m rl.br_eval ffa-h2h NEW OLD # K/D head-to-head
 AUTODIEP_MODE=ffa ./venv/bin/python -m rl.br_eval ffa CKPT        # K/D vs 9 scripted bots
 ./venv/bin/python main.py --ffa                                   # play: uses checkpoints/best_ffa.pt
+```
+
+**Class specialists.** Experiments `p1`–`p4` each train one upgrade path:
+the trained tanks evolve along it on their own (`--class-path`,
+`World.set_class_path`), and old-opponent slots pick their own classes.
+In training, half the lives start at a random level 2–45
+(`AUTODIEP_SPAWN_LEVELS=0.5`), because a fresh life rarely reaches 45.
+Each keeps its own best, `checkpoints/best_ffa_<tag>.pt`:
+
+```sh
+caffeinate -is ./venv/bin/python -m rl.br_pipeline p1     # triplet: Twin -> Triple Shot -> Triplet
+./venv/bin/python main.py --ffa --bot-class triplet       # play against it (also ranger, streamliner, annihilator)
 ```
 
 Experiment `ffa1` starts from the battle royale best and trains against
@@ -338,7 +367,9 @@ tested.
 | `rl/br_pipeline.py` | Experiment runner (steps A, B, and later experiments) |
 | `rl/br_eval.py` | 200-match / head-to-head evaluation |
 | `rl/br_status.py` | Progress summary |
-| `rl/br_warmstart.py` | Widen a pre-classes checkpoint to the class inputs |
+| `rl/br_warmstart.py` | Adapt older checkpoints (pre-classes, fewer classes, smaller hidden layers) to the current inputs without changing how they play; every loader does this on its own |
+| `game/tanks.py` | Class definitions (barrels, bullets, upgrade tree). Add new classes at the end of `TANKS` |
+| `tests/test_classes.py` | Class tree, firing, evolving and warm-start checks: `AUTODIEP_MODE=ffa ./venv/bin/python -m tests.test_classes` |
 | `rl/br_agent.py` | Loads a checkpoint as the game's bots |
 | `checkpoints/br_plan/` | The plan's run: `best.pt`, `latest.pt`, `chunk_*.pt` (one per chunk), `step_*.pt` (every save; also the old-opponent pool), `metrics.csv`, `pipeline.json`, `pipeline.log`, `train.log` |
 | `checkpoints/best.pt`, `best.json` | Overall best checkpoint (battle royale) and its scores |

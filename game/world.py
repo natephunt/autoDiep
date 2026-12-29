@@ -16,18 +16,19 @@ import numpy as np
 import pygame
 
 from . import settings as s
-from .entities import Bullet, Shape, Tank, bullet_travel, ticks
+from .entities import Bullet, Drone, Shape, Tank, bullet_travel, ticks
 
 
 class Control:
-    __slots__ = ("move", "angle", "shoot", "upgrade", "evolve")
+    __slots__ = ("move", "angle", "shoot", "upgrade", "evolve", "aim")
 
-    def __init__(self, move=(0, 0), angle=None, shoot=False, upgrade=None, evolve=None):
+    def __init__(self, move=(0, 0), angle=None, shoot=False, upgrade=None, evolve=None, aim=None):
         self.move = move          # (dx, dy), any length; normalized by apply_thrust
         self.angle = angle        # radians, or None to keep the current one
         self.shoot = shoot
         self.upgrade = upgrade    # stat index 0..7, or None
         self.evolve = evolve      # class name to upgrade into, or None
+        self.aim = aim            # world point drones go to (the mouse); None = pick from angle
 
 
 _LEAD_SCAN = (0.1, 0.25, 0.45, 0.7, 1.0, 1.4, 1.9, 2.4, 3.0)
@@ -84,6 +85,12 @@ def visible(viewer, thing):
             and abs(thing.pos.y - viewer.pos.y) <= hh + thing.radius)
 
 
+def respawn_level(level):
+    """diepcustom: you come back as a Basic at min(level - 1, floor(sqrt(level)
+    * 3.2796)), at least 1 (level 45 -> 22, 30 -> 17, 15 -> 12)."""
+    return max(1, min(level - 1, math.floor(math.sqrt(level) * 3.2796)))
+
+
 class World:
     """Battle royale by default; free-for-all when settings.FFA (no zone,
     respawns, bigger map). time_limit: FFA match length in seconds (None =
@@ -95,7 +102,36 @@ class World:
         self.size = size or (s.FFA_WORLD_SIZE if self.ffa else s.BR_WORLD_SIZE)
         self.time_limit = time_limit
         self.rng = random.Random(seed)
+        self.class_paths = {}    # slot -> class names that tank always evolves along (bots)
         self.reset()
+
+    def set_class_path(self, slot, path):
+        """Tank `slot` evolves along `path` (e.g. Twin, Triple Shot, Triplet)
+        on its own as soon as it can, now and after every respawn; its
+        controller's class picks are ignored. None = picks are its own."""
+        if path:
+            self.class_paths[slot] = tuple(path)
+        else:
+            self.class_paths.pop(slot, None)
+        self.tanks[slot].class_path = self.class_paths.get(slot)
+        self._follow_path(self.tanks[slot])
+
+    def _spawn_setup(self, t):
+        """Per-life setup shared by reset and respawn: the slot's class path,
+        and (training, settings.FFA_SPAWN_LEVEL_SHARE) sometimes a head start
+        at a random level so high-level play gets practised."""
+        t.class_path = self.class_paths.get(t.idx)
+        if self.ffa and s.FFA_SPAWN_LEVEL_SHARE > 0 and self.rng.random() < s.FFA_SPAWN_LEVEL_SHARE:
+            t.add_xp(max(0.0, s.xp_for_level(self.rng.randint(2, s.MAX_LEVEL)) - t.xp))
+        self._follow_path(t)
+
+    @staticmethod
+    def _follow_path(t):
+        while t.class_path:
+            nxt = next((n for n in t.class_options() if n in t.class_path), None)
+            if nxt is None:
+                return
+            t.evolve(nxt)
 
     # ---------- setup ----------
 
@@ -113,6 +149,7 @@ class World:
             t.last_attacker = None
             t.rng = random.Random(self.rng.random())
             self.tanks.append(t)
+            self._spawn_setup(t)
         self.shapes = []
         for kind, count in (s.FFA_SHAPE_COUNT if self.ffa else s.BR_SHAPE_COUNT).items():
             for _ in range(count):
@@ -183,13 +220,19 @@ class World:
             if c is None:
                 tank.fire(False, dt)
                 continue
-            if c.evolve is not None:
+            if tank.class_path:
+                self._follow_path(tank)
+            elif c.evolve is not None:
                 tank.evolve(c.evolve)
             if c.upgrade is not None:
                 tank.upgrade(c.upgrade)
             tank.apply_thrust(pygame.Vector2(c.move), dt)
             if c.angle is not None:
                 tank.angle = c.angle
+            if tank.cls.max_drones:
+                tank.drone_goal = (pygame.Vector2(c.aim) if c.aim is not None else
+                                   self._drone_goal(tank)) if c.shoot else None
+                tank.drone_prey = [] if c.shoot else self._drone_prey(tank)
             self.bullets.extend(tank.fire(c.shoot, dt))
 
         for tank in self.tanks:
@@ -226,6 +269,33 @@ class World:
                     self.placement[t.idx] = 1
             self.done = True
 
+    def _drone_prey(self, tank):
+        """diepcustom drone AI: living tanks and shapes within 900 diep units
+        of the drones' owner (each drone then goes for the nearest)."""
+        r2 = Drone.AI_RANGE ** 2
+        return [e for group in (self.tanks, self.shapes) for e in group
+                if e.alive and e is not tank and e.pos.distance_squared_to(tank.pos) <= r2]
+
+    def _drone_goal(self, tank, cone=math.radians(25), default=400.0):
+        """Where an aim-only controller (bots, the RL policy) sends its drones:
+        the nearest visible tank, else shape, within `cone` of the aim
+        direction; failing both, `default` px straight ahead."""
+        d = pygame.Vector2(math.cos(tank.angle), math.sin(tank.angle))
+        for group in ([t for t in self.tanks if t.alive and t is not tank], self.shapes):
+            best, best_d = None, float("inf")
+            for e in group:
+                if not e.alive or not visible(tank, e):
+                    continue
+                to = e.pos - tank.pos
+                dist = to.length()
+                if dist < 1 or d.angle_to(to) is None:
+                    continue
+                if abs(math.radians((d.angle_to(to) + 180) % 360 - 180)) <= cone and dist < best_d:
+                    best, best_d = e, dist
+            if best is not None:
+                return pygame.Vector2(best.pos)
+        return tank.pos + d * default
+
     def _hurt_tank(self, victim, amount, attacker):
         if not victim.alive:
             return
@@ -259,12 +329,14 @@ class World:
             elif self.time >= self.respawn_at[t.idx]:
                 self.respawn_at[t.idx] = None
                 colors = (t.color, t.barrel_color, t.bullet_color)
-                idx, rng = t.idx, t.rng
+                idx, rng, level = t.idx, t.rng, t.level
                 Tank.__init__(t, self._respawn_point(), *colors, arena_size=(self.size, self.size))
                 t.idx, t.rng = idx, rng
+                t.add_xp(s.xp_for_level(respawn_level(level)))
                 self.placement[idx] = None   # (deaths are detected via placement)
                 t.angle = self.rng.uniform(-math.pi, math.pi)
                 t.last_attacker = None
+                self._spawn_setup(t)
 
     def _respawn_point(self):
         """Of 40 random spots, the one farthest from any living tank."""
@@ -333,7 +405,11 @@ class World:
         hit = self._contact
         for i, j in zip(*np.nonzero(cand)):
             kind = 0 if j < nt else (1 if j < rows else 2)
-            hit(ents[i], ents[j], (mult_t if i < nt else mult_b)[kind], k)
+            a, b = ents[i], ents[j]
+            mult = (mult_t if i < nt else mult_b)[kind]
+            if i >= nt and kind == 1 and (isinstance(a, Drone) or isinstance(b, Drone)):
+                mult = s.MULT_DRONE_BULLET
+            hit(a, b, mult, k)
 
     def _collisions_reference(self, dt):
         """Plain all-pairs version of _collisions (kept for tests)."""
@@ -353,7 +429,8 @@ class World:
                     hit(bl, t, s.MULT_TANK_BULLET, k)
             for other in bullets[i + 1:]:
                 if other.owner is not bl.owner:
-                    hit(bl, other, s.MULT_BULLET_BULLET, k)
+                    drone = isinstance(bl, Drone) or isinstance(other, Drone)
+                    hit(bl, other, s.MULT_DRONE_BULLET if drone else s.MULT_BULLET_BULLET, k)
             for sh in shapes:
                 hit(bl, sh, s.MULT_BULLET_SHAPE, k)
 
@@ -417,7 +494,10 @@ class World:
             killer = t.last_attacker
             if killer is not None and killer.alive:
                 self.kill_levels[killer.idx] += t.level
-                xp = t.xp * s.KILL_XP_SHARE + s.KILL_XP_BASE
+                # FFA (diep): the killer gets the score of the victim's level;
+                # battle royale: a share of the victim's xp.
+                xp = (s.xp_for_level(t.level) if self.ffa else
+                      t.xp * s.KILL_XP_SHARE + s.KILL_XP_BASE)
                 killer.add_xp(xp)
                 killer.kills += 1
                 self.xp_gained[killer.idx] += xp

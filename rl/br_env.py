@@ -53,9 +53,10 @@ class Layout:
     values per bullet. Each block starts with the pre-classes fields in the
     same order, so old weights map over (see rl/br_warmstart.py)."""
 
-    def __init__(self, classes):
+    def __init__(self, classes, n_classes=None):
         self.classes = classes
-        nc, nw = (N_CLASSES, N_WEAPON) if classes else (0, 0)
+        nc, nw = ((n_classes or N_CLASSES), N_WEAPON) if classes else (0, 0)
+        self.n_classes = nc
         self.k_bullets = 12 if classes else 8
         self.self_dim = N_STATS + 17 + nc + nw
         self.tank_dim = 12 + nc + nw
@@ -72,6 +73,21 @@ class Layout:
         out += [(f"tank{k}", self.tank0 + k * self.tank_dim, 12) for k in range(K_TANKS)]
         out += [("shapes", self.shape0, K_SHAPES * self.shape_dim)]
         out += [(f"bullet{k}", self.bullet0 + k * self.bullet_dim, 5) for k in range(8)]
+        return out
+
+    def class_blocks(self):
+        """[(name, start, length)] covering every input of a class layout, with
+        the class one-hot as its own block, for mapping between layouts that
+        differ only in the number of classes (new classes are appended)."""
+        assert self.classes
+        nc, base_self, base_tank = self.n_classes, N_STATS + 17, 12
+        out = [("self", 0, base_self), ("self_cls", base_self, nc),
+               ("self_weapon", base_self + nc, N_WEAPON)]
+        for k in range(K_TANKS):
+            a = self.tank0 + k * self.tank_dim
+            out += [(f"tank{k}", a, base_tank), (f"tank{k}_cls", a + base_tank, nc),
+                    (f"tank{k}_weapon", a + base_tank + nc, N_WEAPON)]
+        out += [("rest", self.shape0, self.dim - self.shape0)]
         return out
 
 
@@ -110,6 +126,11 @@ DEATH_LEVEL_PENALTY = 0.0  # extra death penalty per level you had (FFA)
 # being pushed out takes a lot more. 0 = off. (No refund on death.)
 ZONE_MARGIN_C = 0.0
 ZONE_MARGIN_PX = 250.0
+# Arena wall (FFA): WALL_PENALTY per decision when touching the wall, less
+# farther in, nothing beyond WALL_PX. Bots learned to sit against the wall
+# (nobody can come from behind), which is dull to play against. 0 = off.
+WALL_PENALTY = 0.0
+WALL_PX = 150.0
 
 # Free-for-all (settings.FFA): no placement. Killing and dying dominate, and
 # both scale with level: a high-level kill is worth more, and the higher you
@@ -125,6 +146,15 @@ if s.FFA:
     DEATH_LEVEL_PENALTY = 0.5
     SURVIVE_BONUS = 0.0
     PLACE_BONUS = {}
+    # Levels go to 45 in FFA (20 before): same reward at the top level.
+    KILL_LEVEL_BONUS = 0.5 * 20 / 45
+    DEATH_LEVEL_PENALTY = 0.5 * 20 / 45
+    # ...and diep's xp table needs 23537 xp for level 45, against 6*19^2 =
+    # 2166 for the old level 20: without this, leveling paid ~94 reward
+    # (vs ~9 per kill) and every specialist run learned to farm instead of
+    # fight (level up, K/D down). Same total for a full climb as before.
+    XP_REWARD = 0.004 * 6 * 19 ** 2 / s.xp_for_level(s.MAX_LEVEL)
+    WALL_PENALTY = 0.01        # 0.15/s touching the wall: half a minute there ~ one kill
 
 # Experiments can override any reward constant above without editing this
 # file: AUTODIEP_REWARDS='{"XP_REWARD": 0.01, "PLACE_BONUS": {"1": 12}}'.
@@ -143,6 +173,13 @@ def zone_potential(world, tank):
     return -ZONE_MARGIN_C * min(1.0, max(0.0, (ZONE_MARGIN_PX - inside) / ZONE_MARGIN_PX))
 
 
+def wall_closeness(world, tank):
+    """1 touching the arena wall, 0 at WALL_PX or farther in."""
+    p, size = tank.pos, world.size
+    d = min(p.x, p.y, size - p.x, size - p.y) - tank.radius
+    return min(1.0, max(0.0, 1.0 - d / WALL_PX))
+
+
 def health_potential(tank):
     if not tank.alive or tank.max_hp <= 0:
         return 0.0
@@ -154,6 +191,8 @@ def weapon_features(t):
     classes: bullet speed, shots per second, spread, bullet damage
     multiplier, view range, and whether it has a rear-facing barrel."""
     c = t.cls
+    if not c.barrels:   # Smasher: no gun
+        return (0.0, 0.0, 0.0, 0.0, 1.0 / c.field_factor - 1.0, 0.0)
     b0 = c.barrels[0]
     rate = sum(1.0 / (t.reload_time * bd.reload) for bd in c.barrels)
     rear = any(abs(math.remainder(bd.angle, 2 * math.pi)) > math.pi / 2 for bd in c.barrels)
@@ -183,7 +222,7 @@ def build_obs(world, tank, layout=None):
         min(tank.stat_points, 10) / 10.0, tank.level / s.MAX_LEVEL,
         tank.hp / tank.max_hp, tank.max_hp / 300.0,
         tank.velocity.x * VEL, tank.velocity.y * VEL,
-        tank.reload_timer / s.RELOAD_TIME,
+        min(tank.reload_timer, 4 * s.RELOAD_TIME) / s.RELOAD_TIME,   # inf for Smasher (no gun)
         tank.pos.x / size * 2 - 1, tank.pos.y / size * 2 - 1,
         *zone,
         alive / world.n_tanks, clock,
@@ -246,7 +285,7 @@ def build_obs(world, tank, layout=None):
     for st in range(N_STATS):
         upgrade_mask[st + 1] = float(tank.can_upgrade(st))
     upgrade_mask[N_UPGRADE] = 1.0
-    for name in tank.class_options():
+    for name in ([] if tank.class_path else tank.class_options()):   # a class path evolves on its own
         upgrade_mask[N_UPGRADE + 1 + CLASS_NAMES.index(name)] = 1.0
     can_shoot = float(tank.reload_timer <= (ACTION_REPEAT - 1) * DT + 1e-9)
     return obs, target_mask, target_angles, upgrade_mask, can_shoot
@@ -276,8 +315,10 @@ class BRMatch:
     """One world. `scripted` = set of tank indices driven by ScriptedBot
     instead of the policy (their slots are reported as never valid)."""
 
-    def __init__(self, seed, scripted=(), herders=0):
+    def __init__(self, seed, scripted=(), herders=0, class_paths=None):
         self.world = World(seed=seed)
+        for slot, path in (class_paths or {}).items():
+            self.world.set_class_path(slot, path)
         self.scripted = set(scripted)
         self.herders = set(sorted(self.scripted)[:herders])   # these scripted bots herd
         self.seed = seed
@@ -292,6 +333,8 @@ class BRMatch:
         self.shots = [0] * n
         self.placed = [False] * n   # placement bonus paid
         self.life_start = [0.0] * n  # FFA: when each slot's current life began
+        self.wall = [0.0] * n        # this life: decisions spent within WALL_PX / 3 of the wall
+        self.decisions = [0] * n
 
     def observe(self):
         n = self.world.n_tanks
@@ -319,6 +362,12 @@ class BRMatch:
         for i, t in enumerate(w.tanks):     # FFA: a respawned tank starts a new life
             if w.ffa and t.alive and self.life_start[i] is None:
                 self.life_start[i], self.returns[i] = w.time, 0.0
+                self.wall[i], self.decisions[i] = 0.0, 0
+            if t.alive:
+                c = wall_closeness(w, t)
+                self.wall[i] += c >= 2 / 3
+                self.decisions[i] += 1
+                rewards[i] -= WALL_PENALTY * c
         alive_before = [t.alive for t in w.tanks]
         phi_before = [health_potential(t) for t in w.tanks]
         zphi_before = [zone_potential(w, t) for t in w.tanks]
@@ -374,7 +423,7 @@ class BRMatch:
                         "placement": None, "won": False, "died": died_now[i],
                         "level": t.level, "kills": t.kills, "return": self.returns[i],
                         "length": w.time - (self.life_start[i] or 0.0), "stats": list(t.stats),
-                        "cls": t.cls.name,
+                        "cls": t.cls.name, "wall": self.wall[i] / max(1, self.decisions[i]),
                     })
                     self.life_start[i] = None
             if w.done:
@@ -392,8 +441,8 @@ class BRMatch:
         return rewards, dones, episodes
 
 
-def _worker(conn, seeds, scripted, herders=0):
-    matches = [BRMatch(seed, sc, herders) for seed, sc in zip(seeds, scripted)]
+def _worker(conn, seeds, scripted, herders=0, class_paths=None):
+    matches = [BRMatch(seed, sc, herders, class_paths) for seed, sc in zip(seeds, scripted)]
     while True:
         cmd, data = conn.recv()
         if cmd == "observe":
@@ -418,7 +467,9 @@ class VecBR:
     match or a list with one tuple per match (match m = worker m //
     matches_per_worker)."""
 
-    def __init__(self, n_workers, matches_per_worker, seed=0, scripted=(), herders=0):
+    def __init__(self, n_workers, matches_per_worker, seed=0, scripted=(), herders=0, class_paths=None):
+        """class_paths: {slot: class names} - those slots of every match
+        evolve along that path on their own (World.set_class_path)."""
         n_matches = n_workers * matches_per_worker
         scripted = list(scripted)
         if not (len(scripted) == n_matches and all(isinstance(x, (tuple, list, range)) for x in scripted)):
@@ -430,7 +481,7 @@ class VecBR:
             seeds = [seed + w * matches_per_worker + j for j in range(matches_per_worker)]
             a, b = ctx.Pipe()
             mine = self.scripted[w * matches_per_worker:(w + 1) * matches_per_worker]
-            p = ctx.Process(target=_worker, args=(b, seeds, mine, herders), daemon=True)
+            p = ctx.Process(target=_worker, args=(b, seeds, mine, herders, class_paths), daemon=True)
             p.start()
             self.conns.append(a)
             self.procs.append(p)

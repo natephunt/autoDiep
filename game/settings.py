@@ -107,6 +107,10 @@ FFA_SHAPE_COUNT = {"square": 80, "triangle": 40, "pentagon": 16}   # 2x, same de
 FFA_RESPAWN_DELAY = 2.0
 FFA_MATCH_TIME = 300.0
 FFA_SPAWN_CLEARANCE = 700.0    # respawn at least this far from living tanks when possible
+# Training only (AUTODIEP_SPAWN_LEVELS): this share of FFA lives start at a
+# random level 2..MAX_LEVEL, so bots practise high-level classes that a
+# fresh level-1 life rarely reaches. 0 in the playable game.
+FFA_SPAWN_LEVEL_SHARE = float(_os.environ.get("AUTODIEP_SPAWN_LEVELS", "0"))
 
 # --- Leveling ---
 # AUTODIEP_NO_CLASSES=1: every tank stays Basic, and the RL observation
@@ -116,7 +120,12 @@ FFA_SPAWN_CLEARANCE = 700.0    # respawn at least this far from living tanks whe
 import os as _os
 CLASSES_ENABLED = _os.environ.get("AUTODIEP_NO_CLASSES") != "1"
 
-MAX_LEVEL = 20                 # diep's 45 compressed; one stat point per level after 1 -> 19 points
+# Battle royale matches are short, so its leveling is diep's compressed
+# (max level 20, a stat point every level, xp 6 * (level-1)^2). Free-for-all
+# levels exactly like diep: max level 45, diep's xp table, a stat point every
+# level up to 28 and then every 3rd (33 in all), upgrades at 15 / 30 / 45
+# (game/tanks.py TIER_LEVELS).
+MAX_LEVEL = 45 if FFA else 20
 STAT_MAX = 7                   # 8 stats x 7 = 56, so you can't max everything
 STAT_NAMES = [
     "Health Regen", "Max Health", "Body Damage", "Bullet Speed",
@@ -126,9 +135,23 @@ KILL_XP_SHARE = 0.5            # killer gets this fraction of the victim's xp
 KILL_XP_BASE = 20
 
 
+# diep's level -> score table (diepcustom): each level costs
+# 40/9 * 1.06^(l-1) * min(31, l) more than the last; level 45 = 23536.
+_DIEP_XP = [0.0]
+for _l in range(1, 45):
+    _DIEP_XP.append(_DIEP_XP[-1] + 40 / 9 * 1.06 ** (_l - 1) * min(31, _l))
+
+
 def xp_for_level(level):
     """Total xp needed to reach `level` (level 1 = 0 xp)."""
+    if FFA:
+        return _DIEP_XP[min(level, 45) - 1]
     return 6 * (level - 1) ** 2
+
+
+def stat_point_at(level):
+    """Whether reaching `level` gives a stat point."""
+    return not FFA or level <= 28 or level % 3 == 0
 
 
 # --- diep.io physics ---
@@ -159,6 +182,7 @@ MULT_TANK_SHAPE = 4.0
 MULT_TANK_BULLET = 1.0
 MULT_BULLET_SHAPE = 1.0
 MULT_BULLET_BULLET = 0.25
+MULT_DRONE_BULLET = 1.0        # drones: diep min/max multipliers 1, so max(1, 0.25) * min(1, 1)
 DIEP_BULLET_LIFE = 3.0     # seconds (75 ticks)
 DIEP_RECOIL = 2.0          # units/tick
 REGEN_BOOST_DELAY = 30.0   # seconds without damage before the big regen kicks in
