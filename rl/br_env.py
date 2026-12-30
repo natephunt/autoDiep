@@ -113,6 +113,7 @@ SHAPE_KINDS = ("square", "triangle", "pentagon")
 XP_REWARD = 0.02
 DEAL_BAR_REWARD = 2.0      # per full enemy health bar of damage
 HEALTH_C = 4.0             # health curve scale (high: taking damage is costly)
+HEALTH_FULL = 1.0          # share of max hp above which damage costs nothing (0.5: only the lower half counts)
 KILL_REWARD = 1.0
 SURVIVE_BONUS = 0.4
 PLACE_BONUS = {1: 8.0, 2: 6.0, 3: 4.0}
@@ -131,6 +132,11 @@ ZONE_MARGIN_PX = 250.0
 # (nobody can come from behind), which is dull to play against. 0 = off.
 WALL_PENALTY = 0.0
 WALL_PX = 150.0
+# Aggression (rlTransformer/aggro.py), per decision, 0 = off:
+RETREAT_PENALTY = 0.0      # moving away from the nearest visible enemy at base top speed, while over 30% hp
+ENGAGE_BONUS = 0.0         # nearest visible enemy within ENGAGE_PX, while over 30% hp
+ENGAGE_PX = 500.0
+OUTSIDE_PENALTY = 0.0      # being outside the zone
 
 # Free-for-all (settings.FFA): no placement. Killing and dying dominate, and
 # both scale with level: a high-level kill is worth more, and the higher you
@@ -173,6 +179,25 @@ def zone_potential(world, tank):
     return -ZONE_MARGIN_C * min(1.0, max(0.0, (ZONE_MARGIN_PX - inside) / ZONE_MARGIN_PX))
 
 
+def aggression_reward(world, tank):
+    """RETREAT_PENALTY, ENGAGE_BONUS and OUTSIDE_PENALTY for one decision."""
+    if not (RETREAT_PENALTY or ENGAGE_BONUS or OUTSIDE_PENALTY):
+        return 0.0
+    to_center = world.zone_center - tank.pos
+    inside = world.zone_radius - to_center.length()
+    r = -OUTSIDE_PENALTY if inside < 0 else 0.0
+    enemy = _nearest(tank, [t for t in world.tanks if t.alive and t is not tank], 1)
+    if enemy and tank.hp > 0.3 * tank.max_hp:
+        d2, e = enemy[0]
+        dist = math.sqrt(d2)
+        r += ENGAGE_BONUS * (dist < ENGAGE_PX)
+        # Coming back in from the zone's edge is never a retreat.
+        if not (inside < ZONE_MARGIN_PX and tank.velocity.dot(to_center) > 0):
+            away = -tank.velocity.dot(e.pos - tank.pos) / max(dist, 1.0)
+            r -= RETREAT_PENALTY * min(1.0, max(0.0, away * VEL))
+    return r
+
+
 def wall_closeness(world, tank):
     """1 touching the arena wall, 0 at WALL_PX or farther in."""
     p, size = tank.pos, world.size
@@ -183,7 +208,7 @@ def wall_closeness(world, tank):
 def health_potential(tank):
     if not tank.alive or tank.max_hp <= 0:
         return 0.0
-    return HEALTH_C * math.sqrt(max(0.0, tank.hp) / tank.max_hp)
+    return HEALTH_C * math.sqrt(min(1.0, max(0.0, tank.hp) / tank.max_hp / HEALTH_FULL))
 
 
 def weapon_features(t):
@@ -404,7 +429,7 @@ class BRMatch:
             if alive_before[i]:
                 rewards[i] += health_potential(t) - phi_before[i]
                 if t.alive and not w.done:      # (w.done: world already reset for the next match)
-                    rewards[i] += zone_potential(w, t) - zphi_before[i]
+                    rewards[i] += zone_potential(w, t) - zphi_before[i] + aggression_reward(w, t)
 
         dones = np.zeros(n, dtype=np.float32)
         for i, t in enumerate(w.tanks):
@@ -441,8 +466,8 @@ class BRMatch:
         return rewards, dones, episodes
 
 
-def _worker(conn, seeds, scripted, herders=0, class_paths=None):
-    matches = [BRMatch(seed, sc, herders, class_paths) for seed, sc in zip(seeds, scripted)]
+def _worker(conn, seeds, scripted, herders=0, class_paths=None, match_cls=BRMatch):
+    matches = [match_cls(seed, sc, herders, class_paths) for seed, sc in zip(seeds, scripted)]
     while True:
         cmd, data = conn.recv()
         if cmd == "observe":
@@ -467,7 +492,8 @@ class VecBR:
     match or a list with one tuple per match (match m = worker m //
     matches_per_worker)."""
 
-    def __init__(self, n_workers, matches_per_worker, seed=0, scripted=(), herders=0, class_paths=None):
+    def __init__(self, n_workers, matches_per_worker, seed=0, scripted=(), herders=0, class_paths=None,
+                 match_cls=BRMatch):
         """class_paths: {slot: class names} - those slots of every match
         evolve along that path on their own (World.set_class_path)."""
         n_matches = n_workers * matches_per_worker
@@ -481,7 +507,7 @@ class VecBR:
             seeds = [seed + w * matches_per_worker + j for j in range(matches_per_worker)]
             a, b = ctx.Pipe()
             mine = self.scripted[w * matches_per_worker:(w + 1) * matches_per_worker]
-            p = ctx.Process(target=_worker, args=(b, seeds, mine, herders, class_paths), daemon=True)
+            p = ctx.Process(target=_worker, args=(b, seeds, mine, herders, class_paths, match_cls), daemon=True)
             p.start()
             self.conns.append(a)
             self.procs.append(p)

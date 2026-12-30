@@ -25,6 +25,56 @@ project folder (`cd ~/dev/autoDiep`).
                                            # run 3 (trained before classes), everyone Basic
 ```
 
+### Play against each stage
+
+Oldest to newest. The dates are when each bot was trained.
+
+```sh
+# 1. 1v1 duels, PPO self-play (Nov 22-23, watch only)
+./venv/bin/python -m rl.watch_versus --run checkpoints/2026-11-22_00-56-23
+./venv/bin/python -m rl.watch_versus --run checkpoints/2026-11-23_00-08-13       # half the fire rate
+
+# 2. First battle royale bots, no classes (Nov 23)
+./venv/bin/python main.py --no-classes --checkpoint checkpoints/br_2026-11-23_01-08-28/latest.pt   # run 1: barely levels up
+./venv/bin/python main.py --no-classes --checkpoint checkpoints/br_2026-11-23_02-04-59/latest.pt   # run 2: learned to farm
+./venv/bin/python main.py --no-classes --checkpoint checkpoints/br_2026-11-23_11-31-05/latest.pt   # run 3: real diep physics
+
+# 3. Battle royale with classes (Nov 25-26)
+./venv/bin/python main.py --bots policy --checkpoint checkpoints/br_plan/best.pt     # steps A and B
+./venv/bin/python main.py --bots policy --checkpoint checkpoints/best.pt             # best PPO bot
+
+# 4. Free-for-all (Nov 26-27)
+./venv/bin/python main.py --ffa --checkpoint checkpoints/ffa_1/best.pt               # first FFA bot
+./venv/bin/python main.py --ffa                                                      # best FFA bot
+./venv/bin/python main.py --ffa --bot-class triplet                                  # also ranger, streamliner, annihilator
+
+# 5. Transformers (Dec 28-29), battle royale
+./venv/bin/python main.py --bots transformer --checkpoint checkpoints/transformer_br.pt        # copies the PPO bot
+./venv/bin/python main.py --bots transformer --checkpoint checkpoints/transformer_me.pt        # + the player's movement
+./venv/bin/python main.py --bots transformer --checkpoint checkpoints/transformer_rl.pt        # + reinforcement learning
+./venv/bin/python main.py --bots transformer --checkpoint checkpoints/transformer_aggro.pt     # first aggressive bot
+./venv/bin/python main.py --bots transformer --checkpoint checkpoints/transformer_strong.pt    # aims by choosing a target
+./venv/bin/python main.py --bots transformer --checkpoint checkpoints/transformer_win.pt       # places best
+./venv/bin/python main.py --bots transformer --checkpoint checkpoints/transformer_aggro_v4.pt  # charges you
+./venv/bin/python main.py --bots transformer --checkpoint checkpoints/transformer_closer.pt    # win bot, then aggro for the last two
+./venv/bin/python main.py --bots transformer --checkpoint checkpoints/transformer_aggro_final.pt    # aggro, trained twice as long
+./venv/bin/python main.py --bots transformer --checkpoint checkpoints/transformer_closer_final.pt   # the final bot
+```
+
+Add `--spectate` to any `main.py` line to watch instead of play. To film a match,
+replace `main.py` with `-m video.clips play` (see `video/clips.py`). All
+transformer bots now use the zone rule and low randomness from section 2c, so the
+older ones play better than they did when they were made.
+
+What the current game can't run (the September 1v1 bots, runs 4 and 5, the per-class
+network, the early transformers as they first played) is in `legacy/film.py`:
+
+```sh
+./venv/bin/python -m legacy.film list
+./venv/bin/python -m legacy.film play run4                      # play against a stage
+./venv/bin/python -m legacy.film september video/clips/sept.mp4 # film the first 1v1 bots (watch only)
+```
+
 With no `--checkpoint`, the game uses `checkpoints/best.pt`, the best
 checkpoint of every experiment so far (see `checkpoints/best.json`). If
 that doesn't exist, it uses the newest `checkpoints/br_*` run's `best.pt`,
@@ -239,6 +289,82 @@ exists, `main.py --ffa` uses the battle royale best.
 
 ---
 
+## 2c. Imitation transformer (`rlTransformer/`)
+
+A second kind of bot: a small causal transformer (3 layers, 4 heads, 128
+wide, about 650k parameters) that copies recorded play instead of learning
+from rewards. Each decision (15 a second) it sees the last 30 states and
+actions (2 s) and outputs W/A/S/D, the trigger and an aim direction. Stat
+points and classes are fixed: `BUILD` and `CLASS_PATH` in
+`rlTransformer/agent.py` (Twin -> Triple Shot -> Triplet).
+
+```sh
+./venv/bin/python -m rlTransformer.data 200        # record the best PPO bot (about 1.5 min)
+./venv/bin/python -m rlTransformer.train           # base model -> checkpoints/transformer_br.pt (about 7 min)
+./venv/bin/python main.py --record auto            # record yourself, with the bot's stats and classes
+./venv/bin/python -m rlTransformer.train --data human --init checkpoints/transformer_br.pt \
+    --lr 2e-4 --steps 400 --out checkpoints/transformer_me.pt      # add your movement
+./venv/bin/python main.py --bots transformer --checkpoint checkpoints/transformer_me.pt
+./venv/bin/python -m rlTransformer.eval checkpoints/transformer_me.pt 200                     # vs 9 scripted bots
+./venv/bin/python -m rlTransformer.eval checkpoints/transformer_me.pt 60 --vs checkpoints/best.pt  # 5 v 5
+./venv/bin/python -m tests.test_transformer
+```
+
+- Your recordings only teach **movement**; the base model aims and shoots.
+  `--share` (default 0.5) sets how much of the movement is yours: higher
+  runs away less, but 1.0 charges until it dies.
+- Recordings are in `rlTransformer/data/` (not in git), one file per life
+  for yours. Battle royale and FFA are kept apart; add `--ffa` to `main.py` and
+  `AUTODIEP_MODE=ffa` to the other commands for FFA.
+- **Reinforcement learning:** `./venv/bin/python -m rlTransformer.rl --steps 10000000`
+  continues from `transformer_me.pt` with PPO and writes
+  `checkpoints/transformer_rl.pt` (run it again to continue; about 5,000 decisions a
+  second). Its rewards, `REWARDS` at the top of `rlTransformer/rl.py`, favor
+  fighting over hiding: compared with the table above, xp and outliving are
+  1/4, damage dealt 2x, kills 5x, and your own health only counts below
+  half, and being near or outside the zone's edge costs. `--herders 3`
+  trains against bots that try to push it out. Battle royale only.
+- **Best bot so far:** `checkpoints/transformer_win.pt`. **Most aggressive:**
+  `checkpoints/transformer_aggro_final.pt` (`transformer_aggro_v4.pt` is the same run at
+  20M steps). Both use the newer network
+  (`TargetNet`, trained by `rlTransformer/aggro.py`), which aims by choosing a
+  target:
+
+```sh
+# best bot: copy the PPO bot, then learn from placement-heavy rewards
+./venv/bin/python -m rlTransformer.aggro imitate --data teacher --steps 3000 --out checkpoints/transformer_strong.pt
+AUTODIEP_REWARDS='{"XP_REWARD":0.01,"DEAL_BAR_REWARD":3,"KILL_REWARD":3,"SURVIVE_BONUS":0.4,"HEALTH_C":3,"HEALTH_FULL":1,"PLACE_BONUS":{"1":12,"2":6,"3":4}}' \
+  ./venv/bin/python -m rlTransformer.aggro rl --init checkpoints/transformer_strong.pt --out checkpoints/transformer_win.pt \
+  --human 0 --herders 0 --rollout 512 --minibatch 512 --lr 3e-5 --steps 30000000
+
+# aggressive bot: transformer_aggro.pt (from your recordings, 5M steps), then bigger batches and more pay for charging
+AUTODIEP_REWARDS='{"XP_REWARD":0.005,"DEAL_BAR_REWARD":4,"KILL_REWARD":6,"SURVIVE_BONUS":0,"HEALTH_C":1.5,"HEALTH_FULL":0.5,"DEATH_PENALTY":1,"PLACE_BONUS":{"1":4},"RETREAT_PENALTY":0.06,"ENGAGE_BONUS":0.006}' \
+  ./venv/bin/python -m rlTransformer.aggro rl --init checkpoints/transformer_aggro.pt --out checkpoints/transformer_aggro_final.pt \
+  --human 0.001 --herders 2 --rollout 512 --minibatch 512 --lr 5e-5 --steps 40000000
+```
+
+  Rewards set this way replace the ones at the top of the file. An `--out` that
+  exists is continued, so use a new name to start over. The small default
+  batches made a good bot steadily worse.
+- **Strong early, aggressive at the end:** `checkpoints/transformer_closer_final.pt`
+  plays as the best bot until two tanks are left, then as the aggressive one,
+  which wins 92% of fully upgraded 1v1s against it. Rebuild it after
+  either one changes:
+
+```sh
+./venv/bin/python -m rlTransformer.combine checkpoints/transformer_win.pt checkpoints/transformer_aggro_final.pt checkpoints/transformer_closer_final.pt
+./venv/bin/python -m rlTransformer.eval checkpoints/transformer_closer_final.pt 300 --vs checkpoints/transformer_win.pt --duel   # final 1v1s only
+```
+
+- **Two fixed rules when playing** (`rlTransformer/agent.py`): `ZONE_GUARD`
+  walks any transformer bot back when it is within 120 px of the zone's edge, so
+  it can't be pushed out (battle royale only), and `TEMPERATURE` (0.1) makes the
+  newer bots play their best move almost every time.
+- `rlTransformer.play_text` plays a match through text commands, with the
+  game frozen in between (for AI agents).
+
+---
+
 ## 3. Checking progress
 
 ```sh
@@ -361,6 +487,8 @@ tested.
 |---|---|
 | `main.py` | Game launcher |
 | `game/` | Game: `world.py` (simulation, collisions), `entities.py` (tanks, bullets, shapes), `tanks.py` (class definitions), `bots.py` (scripted bots), `game.py` (window, input, drawing), `settings.py` (all constants) |
+| `video/clips.py` | Record, replay and film matches. Needs `pip install imageio-ffmpeg` |
+| `legacy/film.py`, `legacy/september/` | Films and plays the old stages; the original September game and network. Check: `./venv/bin/python -m tests.test_legacy` |
 | `rl/br_env.py` | RL environment: observations, actions, **rewards** |
 | `rl/br_policy.py` | The networks: dense (2×256 policy + 2×256 value) and per-class (`BRPolicyPerClass`) |
 | `rl/br_train.py` | PPO training |
@@ -371,6 +499,7 @@ tested.
 | `game/tanks.py` | Class definitions (barrels, bullets, upgrade tree). Add new classes at the end of `TANKS` |
 | `tests/test_classes.py` | Class tree, firing, evolving and warm-start checks: `AUTODIEP_MODE=ffa ./venv/bin/python -m tests.test_classes` |
 | `rl/br_agent.py` | Loads a checkpoint as the game's bots |
+| `rlTransformer/` | Imitation transformer (section 2c): `model.py`, `data.py` (recording), `train.py`, `rl.py` (reinforcement learning), `aggro.py` (aggressive bot), `combine.py` (one bot for the match, another for the final), `agent.py` (plays), `eval.py`, `play_text.py` |
 | `checkpoints/br_plan/` | The plan's run: `best.pt`, `latest.pt`, `chunk_*.pt` (one per chunk), `step_*.pt` (every save; also the old-opponent pool), `metrics.csv`, `pipeline.json`, `pipeline.log`, `train.log` |
 | `checkpoints/best.pt`, `best.json` | Overall best checkpoint (battle royale) and its scores |
 | `checkpoints/best_ffa.pt`, `best_ffa.json`, `ffa_reference.pt` | FFA's best, and the fixed FFA reference it's scored against |

@@ -1,2 +1,11 @@
 checkpoints/
 rlTransformer/data/
+legacy/converted/
+video/TIMELINE.md
+video/*.m4a
+video/clips/
+video/replays/
+video/out/
+video/__pycache__/
+video/remotion/node_modules/
+.DS_Store
